@@ -302,7 +302,14 @@ class FeedScriptsTests(unittest.TestCase):
                     self.assertEqual(len(plan["git_build_jobs"]), 4 if only == "extensions" else 0)
 
     def test_plan_balances_shards_per_architecture(self) -> None:
-        for count, limit, sizes in ((22, 7, [6, 6, 5, 5]), (35, 7, [7, 7, 7, 7, 7]), (22, 0, [22])):
+        cases = (
+            (35, None, [12, 12, 11]),
+            (37, None, [10, 9, 9, 9]),
+            (22, 7, [6, 6, 5, 5]),
+            (35, 7, [7, 7, 7, 7, 7]),
+            (22, 0, [22]),
+        )
+        for count, limit, sizes in cases:
             with self.subTest(count=count, limit=limit), tempfile.TemporaryDirectory() as td:
                 repo_root = Path(td)
                 prev, _ = write_sample_feeds(repo_root / "feeds")
@@ -316,13 +323,14 @@ class FeedScriptsTests(unittest.TestCase):
                         scope="arch",
                     )
                 arches = json.loads((prev / "feed.json").read_text(encoding="utf-8"))["arches"]
+                shard_args = [] if limit is None else ["--max-per-shard", str(limit)]
                 result = subprocess.run(
                     [
                         sys.executable, str(ROOT / "scripts/plan-publish.py"),
                         "--repo-root", td, "--event", "workflow_dispatch",
                         "--system-version", "0.2.0", "--channel", "preview",
                         "--extensions", "ALL", "--only", "extensions",
-                        "--max-per-shard", str(limit), "--github-output", "",
+                        *shard_args, "--github-output", "",
                     ],
                     check=True,
                     capture_output=True,

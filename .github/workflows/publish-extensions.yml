@@ -25,7 +25,7 @@ on:
       max_per_shard:
         description: "Maximum source=git extensions per build shard (0 disables sharding)"
         type: string
-        default: "7"
+        default: "12"
       subtrees:
         description: "Optional comma-separated subtree filter (empty = all touched subtrees)"
         type: string
@@ -74,7 +74,7 @@ jobs:
             --channel "$INPUT_CHANNEL" \
             --extensions "$INPUT_EXTENSIONS" \
             --only extensions \
-            --max-per-shard "${INPUT_MAX_PER_SHARD:-7}"
+            --max-per-shard "${INPUT_MAX_PER_SHARD:-12}"
 
   build-git:
     name: Build git extensions (${{ matrix.job_id }})

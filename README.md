@@ -79,7 +79,7 @@ Available OE package groups in `onekvm-distro`: `packagegroup-onekvm-cli-tools`,
 - `recipes` defaults to `["onekvm-extension-<id>"]`.
 - `stable` requires a tag or 40-char commit SHA.
 - The workflow checks out each repository at its manifest `ref` and passes it to the distro build via `ONEKVM_RELEASE_WORKTREES`. Use `layer` to override the default `oe-recipes` directory.
-- Changed `source: "git"` extensions are split into balanced shards of at most `max_per_shard` entries per machine. The default `max_per_shard=7` lets a 35-extension feed use five shards per CPU architecture, while `0` disables sharding. Each shard produces clean release IPKs without `.debug` PR suffixes.
+- Changed `source: "git"` extensions are split into balanced shards of at most `max_per_shard` entries per machine. The default `max_per_shard=12` gives a 35-extension feed three shards per CPU architecture. Set `max_per_shard` to `0` to disable sharding. Each shard produces clean release IPKs without `.debug` PR suffixes.
 
 ### 2. `source: "release"` — Pull prebuilt `.ipk` from GitHub Releases
 
@@ -135,7 +135,7 @@ python3 scripts/validate-manifests.py
 | `publish-packages.yml` | Changes under `feeds/**/packages/**` | One job per channel, machine, and package set |
 | `publish-extensions.yml` | Changes under `feeds/**/extensions/**` | One job per git extension shard, controlled by `max_per_shard` |
 
-Manual dispatch takes `system_version`, `channel`, `subtrees`, and `dry_run`; `packages` and `extensions` default to `ALL`, and `publish-extensions.yml` also takes `max_per_shard` (default `7`).
+Manual dispatch takes `system_version`, `channel`, `subtrees`, and `dry_run`. `packages` and `extensions` default to `ALL`, and `publish-extensions.yml` also takes `max_per_shard` (default `12`).
 
 Build jobs from both workflows run in parallel without a lock. Only the `publish` job in each workflow holds the job-level `pkg-feed-publish` concurrency lock and the `feed-publish` environment, so indexing, signing, and rsync to `pkg.onekvm.org` run one at a time.
 

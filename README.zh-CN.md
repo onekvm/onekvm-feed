@@ -78,7 +78,7 @@ feeds/
 
 - `recipes` 可选，默认 `["onekvm-extension-<id>"]`；`stable` 要求 `ref` 为 tag 或 40 位 SHA。
 - 工作流按清单中的 `ref` 检出每个扩展仓库，再通过 `ONEKVM_RELEASE_WORKTREES` 交给发行版构建。`layer` 可指定其他目录，默认为 `oe-recipes`。
-- 变更的 `source: "git"` 扩展按机型切分为每片最多 `max_per_shard` 个扩展的均衡分片。默认 `max_per_shard=7` 时，35 个扩展在每个 CPU 架构使用 5 个分片；设置为 `0` 可关闭分片。每个分片产出无 `.debug` 后缀的干净正式 IPK。
+- 变更的 `source: "git"` 扩展按机型切分为每片最多 `max_per_shard` 个扩展的均衡分片。默认 `max_per_shard=12` 时，35 个扩展在每个 CPU 架构使用 3 个分片。设置为 `0` 可关闭分片。每个分片产出无 `.debug` 后缀的干净正式 IPK。
 
 ### 2. `source: "release"` — 拉取扩展 GitHub Release 成品发布
 
@@ -134,7 +134,7 @@ python3 scripts/validate-manifests.py
 | `publish-packages.yml` | `feeds/**/packages/**` 下的变更 | 每个渠道、机型和软件包集组合一个任务 |
 | `publish-extensions.yml` | `feeds/**/extensions/**` 下的变更 | 每个 Git 扩展分片一个任务，由 `max_per_shard` 控制 |
 
-手动触发可填写 `system_version`、`channel`、`subtrees` 和 `dry_run`；`packages` 与 `extensions` 默认为 `ALL`，`publish-extensions.yml` 另有 `max_per_shard`（默认 `7`）。
+手动触发可填写 `system_version`、`channel`、`subtrees` 和 `dry_run`。`packages` 与 `extensions` 默认为 `ALL`，`publish-extensions.yml` 另有 `max_per_shard`（默认 `12`）。
 
 两个工作流的构建任务不加锁、并行运行。只有各自的 `publish` 任务持有任务级 `pkg-feed-publish` 并发锁与 `feed-publish` 环境，向 `pkg.onekvm.org` 的索引、签名和 rsync 逐个执行。
 

@@ -11,6 +11,9 @@ import sys
 from pathlib import Path
 
 
+DEFAULT_MAX_PER_SHARD = 12
+
+
 def channel_slug(system_version: str, channel: str) -> str:
     return f"{system_version}-{channel}"
 
@@ -125,7 +128,7 @@ def build_plan(
     before_sha: str = "",
     changed_paths: list[str] | None = None,
     only: str = "all",
-    max_per_shard: int = 7,
+    max_per_shard: int = DEFAULT_MAX_PER_SHARD,
 ) -> dict:
     if only not in ("all", "packages", "extensions"):
         raise ValueError(f"invalid --only value {only!r}")
@@ -355,7 +358,12 @@ def main() -> int:
     parser.add_argument("--extensions", default="")
     parser.add_argument("--before", default="")
     parser.add_argument("--only", choices=("all", "packages", "extensions"), default="all")
-    parser.add_argument("--max-per-shard", type=int, default=7, help="Maximum git extensions per machine shard (0 disables sharding)")
+    parser.add_argument(
+        "--max-per-shard",
+        type=int,
+        default=DEFAULT_MAX_PER_SHARD,
+        help="Maximum git extensions per machine shard (0 disables sharding)",
+    )
     parser.add_argument("--github-output", default=os.environ.get("GITHUB_OUTPUT", ""))
     args = parser.parse_args()
     if args.max_per_shard < 0:
