@@ -67,13 +67,25 @@ jobs:
               x, y, z = os.environ["INPUT_VERSION"].split(".")
               manifests = [f"feeds/{x}/{y}/{z}/{os.environ['INPUT_CHANNEL']}.json"]
           else:
-              out = subprocess.check_output(
-                  ["git", "diff", "--name-only", "HEAD~1", "HEAD", "--", "feeds/"],
-                  text=True,
-              )
+              has_parent = subprocess.run(
+                  ["git", "rev-parse", "--verify", "--quiet", "HEAD~1"],
+                  stdout=subprocess.DEVNULL,
+                  stderr=subprocess.DEVNULL,
+              ).returncode == 0
+              if has_parent:
+                  out = subprocess.check_output(
+                      ["git", "diff", "--name-only", "HEAD~1", "HEAD", "--", "feeds/"],
+                      text=True,
+                  )
+                  candidates = [
+                      line.strip() for line in out.splitlines()
+                      if line.strip().endswith(".json") and Path(line.strip()).is_file()
+                  ]
+              else:
+                  candidates = [str(p) for p in sorted(Path("feeds").rglob("*.json"))]
               manifests = sorted(
-                  line.strip() for line in out.splitlines()
-                  if line.strip().endswith(".json") and Path(line.strip()).is_file()
+                  mf for mf in candidates
+                  if json.loads(Path(mf).read_text()).get("extensions")
               )
 
           if not manifests:
