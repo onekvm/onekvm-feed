@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Plan feed publish channels and grouped-by-machine build jobs for Linux packages and git extensions."""
+"""Plan feed publish channels and build jobs for Linux packages and git extensions."""
 
 from __future__ import annotations
 
@@ -98,6 +98,21 @@ def _parse_filter(raw: str, available: set[str], kind: str, directory: Path) -> 
     return wanted
 
 
+def _balanced_chunks(items: list[list[dict]], max_per_shard: int) -> list[list[list[dict]]]:
+    """Keep each extension's targets together in a balanced shard."""
+    if max_per_shard == 0 or len(items) <= max_per_shard:
+        return [items]
+    shard_count = (len(items) + max_per_shard - 1) // max_per_shard
+    base, remainder = divmod(len(items), shard_count)
+    chunks: list[list[list[dict]]] = []
+    offset = 0
+    for idx in range(shard_count):
+        size = base + (1 if idx < remainder else 0)
+        chunks.append(items[offset : offset + size])
+        offset += size
+    return chunks
+
+
 def build_plan(
     *,
     repo_root: Path,
@@ -109,7 +124,13 @@ def build_plan(
     extensions_filter: str = "",
     before_sha: str = "",
     changed_paths: list[str] | None = None,
+    only: str = "all",
+    max_per_shard: int = 7,
 ) -> dict:
+    if only not in ("all", "packages", "extensions"):
+        raise ValueError(f"invalid --only value {only!r}")
+    if max_per_shard < 0:
+        raise ValueError("--max-per-shard must be zero or a positive integer")
     selected_pkgs_by_channel: dict[str, set[str]] = {}
     selected_exts_by_channel: dict[str, set[str]] = {}
 
@@ -127,20 +148,15 @@ def build_plan(
 
         pkg_dir = chan_dir / "packages"
         ext_dir = chan_dir / "extensions"
-        avail_pkgs = {p.stem for p in pkg_dir.glob("*.json")} if pkg_dir.is_dir() else set()
-        avail_exts = {p.stem for p in ext_dir.glob("*.json")} if ext_dir.is_dir() else set()
-
-        if not packages_filter.strip() and not extensions_filter.strip():
-            # Default dispatch with both filters empty: publish all extensions + all packages
-            if avail_pkgs:
-                selected_pkgs_by_channel[chan_rel] = avail_pkgs
-            if avail_exts:
-                selected_exts_by_channel[chan_rel] = avail_exts
-        else:
-            pkgs = _parse_filter(packages_filter, avail_pkgs, "package set", pkg_dir)
-            exts = _parse_filter(extensions_filter, avail_exts, "extension", ext_dir)
+        default_filter = "ALL" if only != "all" or not (packages_filter.strip() or extensions_filter.strip()) else ""
+        if only != "extensions":
+            avail_pkgs = {p.stem for p in pkg_dir.glob("*.json")}
+            pkgs = _parse_filter(packages_filter.strip() or default_filter, avail_pkgs, "package set", pkg_dir)
             if pkgs:
                 selected_pkgs_by_channel[chan_rel] = pkgs
+        if only != "packages":
+            avail_exts = {p.stem for p in ext_dir.glob("*.json")}
+            exts = _parse_filter(extensions_filter.strip() or default_filter, avail_exts, "extension", ext_dir)
             if exts:
                 selected_exts_by_channel[chan_rel] = exts
     else:
@@ -159,14 +175,14 @@ def build_plan(
             if not (chan_dir / "feed.json").is_file():
                 continue
             chan_rel = chan_dir.relative_to(repo_root).as_posix()
-            if p.parent.name == "packages":
+            if p.parent.name == "packages" and only in ("all", "packages"):
                 selected_pkgs_by_channel.setdefault(chan_rel, set()).add(p.stem)
-            else:
+            elif p.parent.name == "extensions" and only in ("all", "extensions"):
                 selected_exts_by_channel.setdefault(chan_rel, set()).add(p.stem)
 
     all_channels = sorted(set(selected_pkgs_by_channel.keys()) | set(selected_exts_by_channel.keys()))
     channels: list[dict] = []
-    pkg_jobs_by_key: dict[tuple[str, str], dict] = {}
+    pkg_jobs_by_key: dict[tuple[str, str, str], dict] = {}
     git_jobs_by_key: dict[tuple[str, str], dict] = {}
 
     for chan_rel in all_channels:
@@ -197,7 +213,7 @@ def build_plan(
         all_machine: str = feed.get("all_arch_machine", "onekvm-qemux86-64")
         targets: dict[str, str] = feed["targets"]
 
-        # 1) Plan Linux/OE package builds grouped by (channel_dir, machine)
+        # Plan one Linux/OE build per channel, machine, and package set.
         for pkg_id in pkg_ids:
             pkg = json.loads((chan_dir / "packages" / f"{pkg_id}.json").read_text(encoding="utf-8"))
             scope = pkg["scope"]
@@ -220,10 +236,10 @@ def build_plan(
                 raise ValueError(f"unsupported scope {scope!r} for package set {pkg_id}")
 
             for target_id, machine, arch in pairs:
-                key = (chan_rel, machine)
+                key = (chan_rel, machine, pkg_id)
                 if key not in pkg_jobs_by_key:
                     pkg_jobs_by_key[key] = {
-                        "job_id": f"{slug}-{machine}",
+                        "job_id": f"{slug}-{machine}-{pkg_id}",
                         "channel_dir": chan_rel,
                         "channel_slug": slug,
                         "system_version": sys_ver,
@@ -303,7 +319,19 @@ def build_plan(
                 )
 
     pkg_build_jobs = [pkg_jobs_by_key[k] for k in sorted(pkg_jobs_by_key.keys())]
-    git_build_jobs = [git_jobs_by_key[k] for k in sorted(git_jobs_by_key.keys())]
+    git_build_jobs: list[dict] = []
+    for key in sorted(git_jobs_by_key.keys()):
+        job = git_jobs_by_key[key]
+        by_extension: dict[str, list[dict]] = {}
+        for ext in job["extensions"]:
+            by_extension.setdefault(ext["ext_id"], []).append(ext)
+        chunks = _balanced_chunks(list(by_extension.values()), max_per_shard)
+        for idx, chunk in enumerate(chunks, start=1):
+            shard = dict(job)
+            shard["extensions"] = [ext for group in chunk for ext in group]
+            if len(chunks) > 1:
+                shard["job_id"] = f"{job['job_id']}-s{idx}"
+            git_build_jobs.append(shard)
     return {
         "channels": channels,
         "pkg_build_jobs": pkg_build_jobs,
@@ -326,8 +354,12 @@ def main() -> int:
     parser.add_argument("--packages", default="")
     parser.add_argument("--extensions", default="")
     parser.add_argument("--before", default="")
+    parser.add_argument("--only", choices=("all", "packages", "extensions"), default="all")
+    parser.add_argument("--max-per-shard", type=int, default=7, help="Maximum git extensions per machine shard (0 disables sharding)")
     parser.add_argument("--github-output", default=os.environ.get("GITHUB_OUTPUT", ""))
     args = parser.parse_args()
+    if args.max_per_shard < 0:
+        parser.error("--max-per-shard must be zero or a positive integer")
 
     plan = build_plan(
         repo_root=args.repo_root,
@@ -338,6 +370,8 @@ def main() -> int:
         packages_filter=args.packages,
         extensions_filter=args.extensions,
         before_sha=args.before,
+        only=args.only,
+        max_per_shard=args.max_per_shard,
     )
 
     if args.github_output:

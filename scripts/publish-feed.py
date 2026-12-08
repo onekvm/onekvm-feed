@@ -117,6 +117,19 @@ def sign_index(gpg_home: Path, signing_fpr: str, directory: Path) -> None:
     )
 
 
+INDEX_FILES = ("Packages", "Packages.gz", "Packages.asc")
+
+
+def rsync_subtree(src: Path, dest: str, extra: list[str]) -> None:
+    subprocess.run(["rsync", "-a", "--delete", *extra, f"{src}/", f"{dest}/"], check=True)
+    # rsync's quick check compares size and whole-second mtime. Back-to-back publishes of
+    # the same subtree can produce a same-size signature in the same second, so always
+    # resend the small index files to keep Packages and Packages.asc in step.
+    indexes = [str(src / name) for name in INDEX_FILES if (src / name).is_file()]
+    if indexes:
+        subprocess.run(["rsync", "-a", "--ignore-times", *extra, *indexes, f"{dest}/"], check=True)
+
+
 def resolve_product_for_machine(targets: dict[str, str], target_key: str) -> str:
     if target_key in targets:
         return target_key
@@ -139,6 +152,11 @@ def route_ipk_subtree(scope: str, target_key: str, filename: str, targets: dict[
         product = resolve_product_for_machine(targets, target_key)
         return f"targets/{product}"
     raise ValueError(f"unsupported scope {scope!r}")
+
+
+def _artifact_roots(root: Path, slug: str) -> list[Path]:
+    """Find channel directories in single and multiple artifact downloads."""
+    return [path for path in [root / slug, *sorted(root.glob(f"*/{slug}"))] if path.is_dir()]
 
 
 def load_channel(
@@ -213,12 +231,8 @@ def collect_items(
         # Support either <pkg_builds_dir>/<slug>/<machine>/{packages,targets}/...
         # or downloaded artifact dirs <pkg_builds_dir>/pkg-ipks-*/<slug>/<machine>/{packages,targets}/...
         machine_roots: list[Path] = []
-        direct_slug = pkg_builds_dir / slug
-        if direct_slug.is_dir():
-            machine_roots.extend(p for p in sorted(direct_slug.iterdir()) if p.is_dir())
-        for art_slug in sorted(pkg_builds_dir.glob(f"*/{slug}")):
-            if art_slug.is_dir():
-                machine_roots.extend(p for p in sorted(art_slug.iterdir()) if p.is_dir())
+        for art_slug in _artifact_roots(pkg_builds_dir, slug):
+            machine_roots.extend(p for p in sorted(art_slug.iterdir()) if p.is_dir())
 
         collected_pkg_count = 0
         for mroot in machine_roots:
@@ -233,6 +247,7 @@ def collect_items(
                 f"no built IPKs found for package sets {sorted(packages.keys())} under {pkg_builds_dir}"
             )
 
+    git_roots = _artifact_roots(git_builds_dir, slug) if git_builds_dir is not None else []
     # 2) Collect extension IPKs (both source='release' and source='git')
     for ext_id, ext in sorted(extensions.items()):
         source = ext["source"]
@@ -267,20 +282,13 @@ def collect_items(
                 raise ValueError(f"unsupported scope {scope!r}")
 
             for target_key in expected_targets:
-                candidates = [
-                    git_builds_dir / slug / ext_id / target_key,
-                    git_builds_dir / ext_id / target_key,
+                subpath = Path(ext_id) / target_key
+                # The flat local layout predates channel-qualified artifacts.
+                ipks = [
+                    ipk
+                    for root in [*git_roots, git_builds_dir]
+                    for ipk in sorted((root / subpath).glob("*.ipk"))
                 ]
-                target_dirs = [d for d in candidates if d.is_dir()]
-                if not target_dirs:
-                    target_dirs = [
-                        p
-                        for p in sorted(git_builds_dir.glob(f"*/{slug}/{ext_id}/{target_key}"))
-                        if p.is_dir()
-                    ]
-                ipks: list[Path] = []
-                for d in target_dirs:
-                    ipks.extend(sorted(d.glob("*.ipk")))
                 if not ipks:
                     raise FileNotFoundError(
                         f"no built IPKs found for git extension {ext_id!r} target {target_key!r} under {git_builds_dir}"
@@ -493,26 +501,16 @@ def publish_channel(
                         remote_dest = f"{dest}{rel_version}/{subtree}"
                     else:
                         remote_dest = f"{dest.rstrip('/')}/{rel_version}/{subtree}"
-                    subprocess.run(
-                        [
-                            "rsync",
-                            "-a",
-                            "--delete",
-                            "--mkpath",
-                            "--chmod=Du=rwx,Dg=rx,Do=rx,Fu=rw,Fg=r,Fo=r",
-                            f"{staged_dir / subtree}/",
-                            f"{remote_dest}/",
-                        ],
-                        check=True,
+                    rsync_subtree(
+                        staged_dir / subtree,
+                        remote_dest,
+                        ["--mkpath", "--chmod=Du=rwx,Dg=rx,Do=rx,Fu=rw,Fg=r,Fo=r"],
                     )
                     print(f"[{rel_version}/{subtree}] published -> {remote_dest}/")
                 else:
                     local_dest = Path(dest) / rel_version / subtree
                     local_dest.mkdir(parents=True, exist_ok=True)
-                    subprocess.run(
-                        ["rsync", "-a", "--delete", f"{staged_dir / subtree}/", f"{local_dest}/"],
-                        check=True,
-                    )
+                    rsync_subtree(staged_dir / subtree, str(local_dest), [])
                     print(f"[{rel_version}/{subtree}] published -> {local_dest}/")
 
     return subtrees_to_publish

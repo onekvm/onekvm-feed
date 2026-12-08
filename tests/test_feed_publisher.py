@@ -9,6 +9,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -174,7 +175,7 @@ class FeedScriptsTests(unittest.TestCase):
             errs, _, _ = VAL.validate_channel_dir(prev, feeds)
             self.assertTrue(any("build_kernel" in e for e in errs))
 
-    def test_plan_groups_linux_packages_and_git_extensions(self) -> None:
+    def test_plan_splits_package_sets_by_machine(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo_root = Path(td)
             feeds = repo_root / "feeds"
@@ -221,20 +222,41 @@ class FeedScriptsTests(unittest.TestCase):
             self.assertFalse(plan_arch["has_git_builds"])
             self.assertEqual(len(plan_arch["pkg_build_jobs"]), 4)
 
-            # Machine-scoped kernel + arch-scoped cli-tools -> grouped into 5 machine jobs
+            # Machine-scoped kernel + arch-scoped cli-tools -> one runner per package set and machine
             plan_both = PLAN.build_plan(
                 repo_root=repo_root,
                 event="push",
                 changed_paths=[
                     "feeds/0.y.z/0.2.z/0.2.0/preview/packages/kernel.json",
                     "feeds/0.y.z/0.2.z/0.2.0/preview/packages/cli-tools.json",
+                    "feeds/0.y.z/0.2.z/0.2.0/preview/extensions/netbird.json",
                 ],
+                only="packages",
             )
-            self.assertEqual(len(plan_both["pkg_build_jobs"]), 5)
-            pro_job = [j for j in plan_both["pkg_build_jobs"] if j["machine"] == "onekvm-nanokvm-pro"][0]
-            go_job = [j for j in plan_both["pkg_build_jobs"] if j["machine"] == "onekvm-nanokvm-go"][0]
-            self.assertEqual([p["pkg_id"] for p in pro_job["package_sets"]], ["cli-tools", "kernel"])
-            self.assertEqual([p["pkg_id"] for p in go_job["package_sets"]], ["kernel"])
+            jobs = plan_both["pkg_build_jobs"]
+            self.assertEqual(len(jobs), 9)
+            self.assertEqual(len({job["job_id"] for job in jobs}), 9)
+            for job in jobs:
+                self.assertEqual(len(job["package_sets"]), 1)
+                pkg_id = job["package_sets"][0]["pkg_id"]
+                self.assertEqual(job["job_id"], f"0.2.0-preview-{job['machine']}-{pkg_id}")
+            self.assertEqual(plan_both["channels"][0]["extensions"], [])
+            self.assertEqual(plan_both["git_build_jobs"], [])
+
+            # The same push seen by the extensions workflow ignores package-set changes.
+            plan_ext = PLAN.build_plan(
+                repo_root=repo_root,
+                event="push",
+                changed_paths=[
+                    "feeds/0.y.z/0.2.z/0.2.0/preview/packages/kernel.json",
+                    "feeds/0.y.z/0.2.z/0.2.0/preview/extensions/netbird.json",
+                ],
+                only="extensions",
+            )
+            self.assertEqual(plan_ext["pkg_build_jobs"], [])
+            self.assertEqual(plan_ext["channels"][0]["packages"], [])
+            self.assertEqual(plan_ext["channels"][0]["extensions"], ["netbird"])
+            self.assertEqual(len(plan_ext["git_build_jobs"]), 4)
 
             # workflow_dispatch selecting ONLY packages=kernel skips extensions
             plan_disp = PLAN.build_plan(
@@ -250,7 +272,94 @@ class FeedScriptsTests(unittest.TestCase):
             self.assertEqual(len(plan_disp["pkg_build_jobs"]), 5)
             self.assertEqual(plan_disp["git_build_jobs"], [])
 
-    def test_unified_packages_and_extensions_publish_and_p256_signing(self) -> None:
+    def test_plan_cli_isolates_packages_and_extensions(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo_root = Path(td)
+            prev, _ = write_sample_feeds(repo_root / "feeds")
+            UPD.write_package_set(prev, pkg_id="cli-tools", scope="arch", recipes=["htop"])
+            UPD.write_git_extension(
+                prev, ext_id="tailscale", repo="onekvm/onekvm-extension-tailscale", ref="v1.106.4", scope="arch"
+            )
+            for only in ("packages", "extensions"):
+                with self.subTest(only=only):
+                    result = subprocess.run(
+                        [
+                            sys.executable, str(ROOT / "scripts/plan-publish.py"),
+                            "--repo-root", td, "--event", "workflow_dispatch",
+                            "--system-version", "0.2.0", "--channel", "preview",
+                            "--packages", "ALL", "--extensions", "ALL", "--only", only,
+                            "--github-output", "",
+                        ],
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                    )
+                    plan = json.loads(result.stdout)
+                    channel = plan["channels"][0]
+                    self.assertEqual(channel["packages"], ["cli-tools"] if only == "packages" else [])
+                    self.assertEqual(channel["extensions"], ["tailscale"] if only == "extensions" else [])
+                    self.assertEqual(len(plan["pkg_build_jobs"]), 4 if only == "packages" else 0)
+                    self.assertEqual(len(plan["git_build_jobs"]), 4 if only == "extensions" else 0)
+
+    def test_plan_balances_shards_per_architecture(self) -> None:
+        for count, limit, sizes in ((22, 7, [6, 6, 5, 5]), (35, 7, [7, 7, 7, 7, 7]), (22, 0, [22])):
+            with self.subTest(count=count, limit=limit), tempfile.TemporaryDirectory() as td:
+                repo_root = Path(td)
+                prev, _ = write_sample_feeds(repo_root / "feeds")
+                ext_ids = [f"extra-{idx:02d}" for idx in range(count)]
+                for ext_id in ext_ids:
+                    UPD.write_git_extension(
+                        prev,
+                        ext_id=ext_id,
+                        repo=f"onekvm/onekvm-extension-{ext_id}",
+                        ref="v1.0.0",
+                        scope="arch",
+                    )
+                arches = json.loads((prev / "feed.json").read_text(encoding="utf-8"))["arches"]
+                result = subprocess.run(
+                    [
+                        sys.executable, str(ROOT / "scripts/plan-publish.py"),
+                        "--repo-root", td, "--event", "workflow_dispatch",
+                        "--system-version", "0.2.0", "--channel", "preview",
+                        "--extensions", "ALL", "--only", "extensions",
+                        "--max-per-shard", str(limit), "--github-output", "",
+                    ],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                plan = json.loads(result.stdout)
+                self.assertEqual(plan["pkg_build_jobs"], [])
+                self.assertEqual(len(plan["git_build_jobs"]), len(arches) * len(sizes))
+                for arch, machine in arches.items():
+                    jobs = [j for j in plan["git_build_jobs"] if j["machine"] == machine]
+                    self.assertEqual([len(j["extensions"]) for j in jobs], sizes)
+                    expected_ids = [f"0.2.0-preview-{machine}"]
+                    if len(sizes) > 1:
+                        expected_ids = [f"0.2.0-preview-{machine}-s{i}" for i in range(1, len(sizes) + 1)]
+                    self.assertEqual([j["job_id"] for j in jobs], expected_ids)
+                    self.assertEqual(
+                        [(ext["ext_id"], ext["target_id"]) for j in jobs for ext in j["extensions"]],
+                        [(ext_id, arch) for ext_id in ext_ids],
+                    )
+
+    def test_plan_rejects_negative_shard_limit(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            write_sample_feeds(Path(td) / "feeds")
+            result = subprocess.run(
+                [
+                    sys.executable, str(ROOT / "scripts/plan-publish.py"),
+                    "--repo-root", td, "--event", "workflow_dispatch",
+                    "--system-version", "0.2.0", "--channel", "preview",
+                    "--only", "extensions", "--max-per-shard", "-1", "--github-output", "",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("--max-per-shard", result.stderr)
+
+    def test_split_publish_merges_artifacts_and_signs_indexes(self) -> None:
         indexer = shutil.which("opkg-make-index")
         if not indexer:
             candidate = Path("/tmp/opkg-utils/opkg-make-index")
@@ -265,7 +374,6 @@ class FeedScriptsTests(unittest.TestCase):
             prev, _ = write_sample_feeds(feeds)
             gpg_home = root / "gpg"
             make_p256_gpg_home(gpg_home)
-            fpr = PUB.resolve_p256_signing_key(gpg_home, None)
 
             # 1) Linux package set (kernel + headers + metadata)
             UPD.write_package_set(
@@ -276,8 +384,12 @@ class FeedScriptsTests(unittest.TestCase):
                 build_kernel=True,
                 include_runtime_deps=False,
             )
+            UPD.write_package_set(prev, pkg_id="cli-tools", scope="arch", recipes=["htop"])
+            slug = "0.2.0-preview"
+            machine = "onekvm-nanokvm-pro"
+            arch = "aarch64_cortex-a53"
             pkg_builds = root / "pkg-builds"
-            pro_art = pkg_builds / "pkg-ipks-0.2.0-preview-onekvm-nanokvm-pro/0.2.0-preview/onekvm-nanokvm-pro"
+            pro_art = pkg_builds / f"pkg-ipks-{slug}-{machine}-kernel" / slug / machine
             make_dummy_ipk(
                 pro_art / "packages/all/onekvm-feed-metadata_1.0-r2_all.ipk",
                 "onekvm-feed-metadata",
@@ -296,9 +408,23 @@ class FeedScriptsTests(unittest.TestCase):
                 "6.18-r0",
                 "onekvm_nanokvm_pro",
             )
+            cli_art = pkg_builds / f"pkg-ipks-{slug}-{machine}-cli-tools" / slug / machine
+            make_dummy_ipk(
+                cli_art / f"packages/{arch}/main/htop_3.4.0-r0_{arch}.ipk",
+                "htop",
+                "3.4.0-r0",
+                arch,
+            )
+            # Every package-set runner may also emit shared allarch packages; keep one copy.
+            make_dummy_ipk(
+                cli_art / "packages/all/onekvm-feed-metadata_1.0-r2_all.ipk",
+                "onekvm-feed-metadata",
+                "1.0-r2",
+                "all",
+            )
 
             # 2) Git extension (tailscale)
-            UPD.write_git_extension(
+            ts_path = UPD.write_git_extension(
                 prev,
                 ext_id="tailscale",
                 repo="onekvm/onekvm-extension-tailscale",
@@ -306,13 +432,20 @@ class FeedScriptsTests(unittest.TestCase):
                 scope="arch",
                 recipes=["onekvm-extension-tailscale", "tailscale"],
             )
-            ts_path = prev / "extensions/tailscale.json"
-            ts_data = json.loads(ts_path.read_text(encoding="utf-8"))
-            ts_data["arches"] = ["aarch64_cortex-a53"]
-            ts_path.write_text(json.dumps(ts_data, indent=2) + "\n", encoding="utf-8")
+            nb_path = UPD.write_git_extension(
+                prev,
+                ext_id="netbird",
+                repo="onekvm/onekvm-extension-netbird",
+                ref="v1.0.0",
+                scope="arch",
+            )
+            for manifest in (ts_path, nb_path):
+                data = json.loads(manifest.read_text(encoding="utf-8"))
+                data["arches"] = [arch]
+                manifest.write_text(json.dumps(data), encoding="utf-8")
 
             git_builds = root / "git-builds"
-            ext_art = git_builds / "git-ipks-0.2.0-preview-onekvm-nanokvm-pro/0.2.0-preview/tailscale/aarch64_cortex-a53"
+            ext_art = git_builds / f"git-ipks-{slug}-{machine}-s1" / slug / "tailscale" / arch
             make_dummy_ipk(
                 ext_art / "onekvm-extension-tailscale_1.106.4-r12_aarch64_cortex-a53.ipk",
                 "onekvm-extension-tailscale",
@@ -325,46 +458,46 @@ class FeedScriptsTests(unittest.TestCase):
                 "1.106.4-r0.onekvm1",
                 "aarch64_cortex-a53",
             )
+            ext_art_2 = git_builds / f"git-ipks-{slug}-{machine}-s2" / slug / "netbird" / arch
+            make_dummy_ipk(
+                ext_art_2 / f"onekvm-extension-netbird_1.0-r0_{arch}.ipk",
+                "onekvm-extension-netbird",
+                "1.0-r0",
+                arch,
+            )
 
             dest = root / "published"
-            subtrees = PUB.publish_channel(
-                channel_dir=prev,
-                only_packages={"kernel"},
-                only_extensions={"tailscale"},
-                only_subtrees=None,
-                cache_dir=root / "cache",
-                indexer=Path(indexer),
-                gpg_home=gpg_home,
-                signing_fpr=fpr,
-                distro_dir=None,
-                local_baseline_root=None,
-                local_releases_dir=None,
-                pkg_builds_dir=pkg_builds,
-                git_builds_dir=git_builds,
-                dest=str(dest),
-                dry_run=False,
-            )
-            self.assertEqual(
-                subtrees,
-                [
-                    "packages/aarch64_cortex-a53/extensions",
-                    "packages/aarch64_cortex-a53/main",
-                    "packages/all",
-                    "targets/nanokvm-pro",
-                ],
-            )
-            main_idx = (dest / "preview/0.2.0/packages/aarch64_cortex-a53/main/Packages").read_text(encoding="utf-8")
-            self.assertIn("Package: linux-libc-headers-dev", main_idx)
-            self.assertIn("Package: tailscale", main_idx)
-            target_idx = (dest / "preview/0.2.0/targets/nanokvm-pro/Packages").read_text(encoding="utf-8")
-            self.assertIn("Package: kernel-module-tun", target_idx)
-            for sub in subtrees:
-                d = dest / "preview/0.2.0" / sub
-                subprocess.run(
-                    ["gpg", "--batch", "--homedir", str(gpg_home), "--verify", str(d / "Packages.asc"), str(d / "Packages")],
-                    check=True,
+            publish = [
+                sys.executable, str(ROOT / "scripts/publish-feed.py"),
+                "--channel-dir", str(prev), "--cache-dir", str(root / "cache"),
+                "--indexer", indexer, "--gpg-home", str(gpg_home),
+                "--local-baseline-root", str(dest), "--dest", str(dest),
+            ]
+            for args in (
+                ["--packages", "kernel,cli-tools", "--extensions", "__NONE__", "--pkg-builds-dir", str(pkg_builds)],
+                ["--packages", "__NONE__", "--extensions", "tailscale,netbird", "--git-builds-dir", str(git_builds)],
+            ):
+                result = subprocess.run([*publish, *args], capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+            expected_packages = {
+                f"packages/{arch}/extensions": {"onekvm-extension-tailscale", "onekvm-extension-netbird"},
+                f"packages/{arch}/main": {"linux-libc-headers-dev", "htop", "tailscale"},
+                "packages/all": {"onekvm-feed-metadata"},
+                "targets/nanokvm-pro": {"kernel-module-tun"},
+            }
+            for subtree, expected in expected_packages.items():
+                d = dest / "preview/0.2.0" / subtree
+                stanzas = PUB.parse_packages_stanzas((d / "Packages").read_text(encoding="utf-8"))
+                self.assertEqual({stanza["Package"] for stanza in stanzas}, expected)
+                for stanza in stanzas:
+                    self.assertEqual(PUB.sha256_file(d / stanza["Filename"]), stanza["SHA256sum"])
+            for path in (dest / "preview/0.2.0").rglob("Packages"):
+                verify = subprocess.run(
+                    ["gpg", "--batch", "--homedir", str(gpg_home), "--verify", str(path.with_name("Packages.asc")), str(path)],
                     capture_output=True,
                 )
+                self.assertEqual(verify.returncode, 0, f"{path}: {verify.stderr.decode()}")
 
 
 if __name__ == "__main__":

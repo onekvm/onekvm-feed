@@ -1,0 +1,407 @@
+name: Publish Linux Packages & Kernel Feed
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "feeds/**/packages/**"
+  workflow_dispatch:
+    inputs:
+      system_version:
+        description: "Target system version x.y.z (e.g. 0.2.0)"
+        type: string
+        default: "0.2.0"
+      channel:
+        description: "Release channel to publish"
+        type: choice
+        options:
+          - preview
+          - stable
+        default: "preview"
+      packages:
+        description: "Comma-separated Linux package sets (e.g. kernel,cli-tools or ALL)"
+        type: string
+        default: "ALL"
+      subtrees:
+        description: "Optional comma-separated subtree filter (empty = all touched subtrees)"
+        type: string
+        default: ""
+      dry_run:
+        description: "Build, stage, verify, and sign without rsyncing to pkg.onekvm.org"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      channels: ${{ steps.discover.outputs.channels }}
+      pkg_build_jobs: ${{ steps.discover.outputs.pkg_build_jobs }}
+      has_channels: ${{ steps.discover.outputs.has_channels }}
+      has_pkg_builds: ${{ steps.discover.outputs.has_pkg_builds }}
+      distro_repo: ${{ steps.discover.outputs.distro_repo }}
+      distro_ref: ${{ steps.discover.outputs.distro_ref }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate all manifests
+        run: python3 scripts/validate-manifests.py
+
+      - name: Plan Linux package builds
+        id: discover
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+          INPUT_VERSION: ${{ inputs.system_version }}
+          INPUT_CHANNEL: ${{ inputs.channel }}
+          INPUT_PACKAGES: ${{ inputs.packages }}
+        run: |
+          python3 scripts/plan-publish.py \
+            --event "$EVENT_NAME" \
+            --before "$BEFORE_SHA" \
+            --system-version "$INPUT_VERSION" \
+            --channel "$INPUT_CHANNEL" \
+            --packages "$INPUT_PACKAGES" \
+            --only packages
+
+  build-packages:
+    name: Build Linux packages (${{ matrix.job_id }})
+    needs: [plan]
+    if: needs.plan.outputs.has_pkg_builds == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.plan.outputs.pkg_build_jobs) }}
+    defaults:
+      run:
+        working-directory: workspace/onekvm-distro
+    env:
+      GIT_TERMINAL_PROMPT: "0"
+      ONEKVM_DISABLE_PRIVATE_LAYER: "1"
+      ONEKVM_DISABLE_DEV_REPOS: "1"
+      ONEKVM_SEED_GIT_MIRRORS: "0"
+      ONEKVM_SSTATE_DAYS: "7"
+      ONEKVM_BB_PRESSURE_MAX_MEMORY: "0"
+      ONEKVM_RELEASE_CHANNEL: ${{ matrix.channel }}
+      ONEKVM_SSTATE_MIRRORS: ${{ matrix.sstate_mirrors }}
+      ONEKVM_BB_HASHSERVE_UPSTREAM: ${{ matrix.hashserve_upstream }}
+    steps:
+      - name: Free disk space for OpenEmbedded
+        working-directory: ${{ github.workspace }}
+        run: |
+          sudo rm -rf -- /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h "$PWD"
+          docker info >/dev/null
+
+      - name: Check out onekvm-distro
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ matrix.distro_repo }}
+          ref: ${{ matrix.distro_ref }}
+          path: workspace/onekvm-distro
+          persist-credentials: false
+
+      - name: Cache base OE layer repositories
+        uses: actions/cache@v6
+        with:
+          path: |
+            workspace/onekvm-distro/.oe/bitbake
+            workspace/onekvm-distro/.oe/openembedded-core
+            workspace/onekvm-distro/.oe/meta-openembedded
+            workspace/onekvm-distro/.oe/meta-rauc
+          key: oe-base-layers-v1-${{ hashFiles('workspace/onekvm-distro/kas/base.yml') }}
+          restore-keys: |
+            oe-base-layers-v1-
+
+      - name: Restore package-set sstate cache
+        id: sstate-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: workspace/onekvm-distro/.oe/sstate-cache
+          key: feed-pkg-sstate-v1-${{ matrix.machine }}-${{ hashFiles('workspace/onekvm-distro/kas/base.yml') }}-${{ matrix.job_id }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            feed-pkg-sstate-v1-${{ matrix.machine }}-${{ hashFiles('workspace/onekvm-distro/kas/base.yml') }}-${{ matrix.job_id }}-
+            feed-pkg-sstate-v1-${{ matrix.machine }}-${{ hashFiles('workspace/onekvm-distro/kas/base.yml') }}-
+            feed-pkg-sstate-v1-${{ matrix.machine }}-
+
+      - name: Mark sstate baseline timestamp
+        working-directory: ${{ github.workspace }}
+        run: touch /tmp/sstate-start-marker
+
+      - name: Build Linux / OE package sets
+        env:
+          MACHINE_ID: ${{ matrix.machine }}
+          CHANNEL: ${{ matrix.channel }}
+          PKG_SETS_JSON: ${{ toJson(matrix.package_sets) }}
+        run: |
+          set -euo pipefail
+          config=$(make CONF= ONEKVM_MACHINE="$MACHINE_ID" ONEKVM_RELEASE_CHANNEL="$CHANNEL" config show)
+          kas_config=$(printf '%s\n' "$config" | sed -n 's/^KAS_CONFIG=//p')
+          kas_build_dir=$(printf '%s\n' "$config" | sed -n 's/^KAS_BUILD_DIR=//p')
+          export KAS_CONFIG_VAL="$kas_config"
+          export KAS_BUILD_DIR_VAL="$kas_build_dir"
+          python3 - <<'PY'
+          import json, os, shlex, subprocess
+
+          machine = os.environ["MACHINE_ID"]
+          channel = os.environ["CHANNEL"]
+          kas_config = os.environ["KAS_CONFIG_VAL"]
+          kas_build_dir = os.environ["KAS_BUILD_DIR_VAL"]
+          pkg_sets = json.loads(os.environ["PKG_SETS_JSON"])
+
+          need_kernel = any(ps.get("build_kernel") for ps in pkg_sets)
+          direct_recipes = []
+          dep_recipes = []
+          for ps in pkg_sets:
+              target_list = dep_recipes if ps.get("include_runtime_deps", True) else direct_recipes
+              for r in ps.get("recipes", []):
+                  if r not in target_list:
+                      target_list.append(r)
+
+          if need_kernel:
+              print(f"=== build kernel ({machine} · {channel}) ===")
+              subprocess.run(
+                  ["make", "CONF=", f"ONEKVM_MACHINE={machine}", f"ONEKVM_RELEASE_CHANNEL={channel}", "build", "kernel"],
+                  check=True,
+              )
+
+          if direct_recipes:
+              print(f"=== build package (direct): {' '.join(direct_recipes)} ===")
+              subprocess.run(
+                  ["make", "CONF=", f"ONEKVM_MACHINE={machine}", f"ONEKVM_RELEASE_CHANNEL={channel}", "build", "package", *direct_recipes],
+                  check=True,
+              )
+
+          if dep_recipes:
+              print(f"=== bitbake --runall=package_write_ipk: {' '.join(dep_recipes)} ===")
+              env = os.environ.copy()
+              env["ONEKVM_MACHINE"] = machine
+              env["ONEKVM_RELEASE_CHANNEL"] = channel
+              env["ONEKVM_COMPONENT_TARGETS"] = " ".join(dep_recipes)
+              env["KAS_BUILD_DIR"] = kas_build_dir
+              bb_cmd = "bitbake --runall=package_write_ipk " + " ".join(shlex.quote(r) for r in dep_recipes)
+              subprocess.run(
+                  ["./scripts/kas.sh", "shell", kas_config, "-c", bb_cmd],
+                  env=env,
+                  check=True,
+              )
+          PY
+
+      - name: Collect and verify Linux package IPKs
+        env:
+          MACHINE_ID: ${{ matrix.machine }}
+          ARCH_ID: ${{ matrix.arch }}
+          CHANNEL_SLUG: ${{ matrix.channel_slug }}
+          PKG_SETS_JSON: ${{ toJson(matrix.package_sets) }}
+          STAGED_ROOT: ${{ github.workspace }}/staged-pkgs
+        run: |
+          set -euo pipefail
+          config=$(make CONF= ONEKVM_MACHINE="$MACHINE_ID" config show)
+          build_dir=$(printf '%s\n' "$config" | sed -n 's/^KAS_BUILD_DIR=//p')
+          export IPK_ROOT=".oe/${build_dir#/work/}/tmp/deploy/ipk"
+          python3 - <<'PY'
+          import json, os, re, shutil
+          from pathlib import Path
+
+          DEBUG_RE = re.compile(r"\.debug[0-9]{4}")
+          SKIP_SUFFIXES = ("-dbg_", "-src_", "-doc_", "-ptest_")
+
+          ipk_root = Path(os.environ["IPK_ROOT"])
+          staged_root = Path(os.environ["STAGED_ROOT"])
+          slug = os.environ["CHANNEL_SLUG"]
+          machine = os.environ["MACHINE_ID"]
+          arch = os.environ["ARCH_ID"]
+          march = machine.replace("-", "_")
+          pkg_sets = json.loads(os.environ["PKG_SETS_JSON"])
+
+          want_main = any(ps["scope"] in ("arch", "machine") for ps in pkg_sets)
+          machine_products = sorted({ps["target_id"] for ps in pkg_sets if ps["scope"] == "machine"})
+          explicit_exts = {r for ps in pkg_sets for r in ps.get("recipes", []) if r.startswith("onekvm-extension-")}
+
+          out_base = staged_root / slug / machine
+
+          def copy_dir(src_dir: Path, dst_dir: Path) -> int:
+              if not src_dir.is_dir():
+                  return 0
+              count = 0
+              for ipk in sorted(src_dir.glob("*.ipk")):
+                  name = ipk.name
+                  if any(bad in name for bad in SKIP_SUFFIXES):
+                      continue
+                  if DEBUG_RE.search(name):
+                      raise RuntimeError(f"package build produced debug-suffixed IPK: {name}")
+                  if name.startswith("onekvm-extension-") and not any(name.startswith(f"{e}_") for e in explicit_exts):
+                      continue
+                  dst_dir.mkdir(parents=True, exist_ok=True)
+                  shutil.copy2(ipk, dst_dir / name)
+                  count += 1
+              return count
+
+          total = 0
+          total += copy_dir(ipk_root / "all", out_base / "packages" / "all")
+          if want_main:
+              total += copy_dir(ipk_root / arch, out_base / "packages" / arch / "main")
+          for product in machine_products:
+              total += copy_dir(ipk_root / march, out_base / "targets" / product)
+
+          if total == 0:
+              raise RuntimeError(f"no Linux package IPKs collected for {machine} under {ipk_root}")
+          print(f"[{slug}/{machine}] collected {total} clean IPK(s)")
+          PY
+
+      - name: Upload built Linux package IPKs
+        uses: actions/upload-artifact@v7
+        with:
+          name: pkg-ipks-${{ matrix.job_id }}
+          path: ${{ github.workspace }}/staged-pkgs
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Check for new sstate cache files
+        id: sstate-ready
+        if: always() && !cancelled() && steps.sstate-cache.outputs.cache-hit != 'true' && steps.sstate-cache.outputs.cache-primary-key != ''
+        working-directory: ${{ github.workspace }}
+        run: |
+          cache=workspace/onekvm-distro/.oe/sstate-cache
+          if [ -d "$cache" ]; then
+            find "$cache" -type f \( -name '*.tmp*' -o -name '*.lock' \) -delete 2>/dev/null || true
+            if [ -f /tmp/sstate-start-marker ] && [ -n "$(find "$cache" -type f -newer /tmp/sstate-start-marker -size +0c -print -quit)" ]; then
+              echo 'ready=true' >> "$GITHUB_OUTPUT"
+            elif [ ! -f /tmp/sstate-start-marker ] && [ -n "$(find "$cache" -type f -size +0c -print -quit)" ]; then
+              echo 'ready=true' >> "$GITHUB_OUTPUT"
+            fi
+          fi
+
+      - name: Save package-set sstate cache
+        if: always() && !cancelled() && steps.sstate-ready.outputs.ready == 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: workspace/onekvm-distro/.oe/sstate-cache
+          key: ${{ steps.sstate-cache.outputs.cache-primary-key }}
+
+  publish:
+    name: Sign and publish feeds to pkg.onekvm.org
+    needs: [plan, build-packages]
+    if: needs.plan.outputs.has_channels == 'true' && needs.build-packages.result == 'success'
+    concurrency:
+      group: pkg-feed-publish
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    environment: feed-publish
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: feed-repo
+          persist-credentials: false
+
+      - name: Check out onekvm-distro helpers
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ needs.plan.outputs.distro_repo }}
+          ref: ${{ needs.plan.outputs.distro_ref }}
+          path: onekvm-distro
+          sparse-checkout: |
+            scripts/check-feed-transition.py
+            scripts/enrich-extension-icons.py
+            scripts/feed_policy.py
+          persist-credentials: false
+
+      - name: Download built Linux package IPKs
+        uses: actions/download-artifact@v8
+        with:
+          pattern: pkg-ipks-*
+          path: pkg-builds
+
+      - name: Install opkg-utils and tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y gnupg rsync curl python3 git
+          git clone --depth 1 --branch 0.7.0 https://git.yoctoproject.org/opkg-utils /tmp/opkg-utils
+
+      - name: Configure signing key and SSH key
+        env:
+          SIGNING_PRIVATE_KEY: ${{ secrets.ONEKVM_FEED_SIGNING_PRIVATE_KEY || secrets.ONEKVM_SIGNING_PRIVATE_KEY }}
+          SIGNING_PASSPHRASE: ${{ secrets.ONEKVM_FEED_SIGNING_PASSPHRASE || secrets.ONEKVM_SIGNING_PASSPHRASE }}
+          PKG_SYNC_SSH_KEY: ${{ secrets.ONEKVM_PKG_SYNC_SSH_KEY }}
+          PKG_SYNC_HOST: ${{ secrets.ONEKVM_PKG_SYNC_HOST }}
+          PKG_SYNC_PORT: ${{ secrets.ONEKVM_PKG_SYNC_PORT }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p /tmp/feed-gpg ~/.ssh
+          chmod 700 /tmp/feed-gpg ~/.ssh
+          if [ -z "$SIGNING_PRIVATE_KEY" ]; then
+            echo "error: missing secret ONEKVM_FEED_SIGNING_PRIVATE_KEY (or ONEKVM_SIGNING_PRIVATE_KEY)" >&2
+            exit 1
+          fi
+          printf '%s\n' "$SIGNING_PRIVATE_KEY" | \
+            gpg --batch --homedir /tmp/feed-gpg --pinentry-mode loopback \
+              --passphrase "${SIGNING_PASSPHRASE}" --import
+          if [ "$DRY_RUN" != "true" ]; then
+            if [ -z "$PKG_SYNC_SSH_KEY" ] || [ -z "$PKG_SYNC_HOST" ]; then
+              echo "error: missing ONEKVM_PKG_SYNC_SSH_KEY or ONEKVM_PKG_SYNC_HOST" >&2
+              exit 1
+            fi
+            port="${PKG_SYNC_PORT:-9999}"
+            printf '%s\n' "$PKG_SYNC_SSH_KEY" > ~/.ssh/id_pkg_sync
+            chmod 600 ~/.ssh/id_pkg_sync
+            cat > ~/.ssh/config <<EOF
+          Host pkg.onekvm.org
+              HostName ${PKG_SYNC_HOST}
+              Port ${port}
+              User pkg-sync
+              IdentityFile ~/.ssh/id_pkg_sync
+              IdentitiesOnly yes
+              StrictHostKeyChecking accept-new
+          EOF
+            chmod 600 ~/.ssh/config
+          fi
+
+      - name: Stage, verify, sign, and publish feeds
+        env:
+          CHANNELS_JSON: ${{ needs.plan.outputs.channels }}
+          SUBTREES: ${{ inputs.subtrees }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, subprocess
+          channels = json.loads(os.environ["CHANNELS_JSON"])
+          subtrees = os.environ.get("SUBTREES", "")
+          dry_run = os.environ.get("DRY_RUN", "false") == "true"
+          for ch in channels:
+              cmd = [
+                  "python3",
+                  "feed-repo/scripts/publish-feed.py",
+                  "--channel-dir", f"feed-repo/{ch['channel_dir']}",
+                  "--packages", ",".join(ch["packages"]),
+                  "--extensions", "__NONE__",
+                  "--pkg-builds-dir", "pkg-builds",
+                  "--gpg-home", "/tmp/feed-gpg",
+                  "--indexer", "/tmp/opkg-utils/opkg-make-index",
+                  "--distro-dir", "onekvm-distro",
+                  "--dest", "pkg-sync@pkg.onekvm.org:/",
+              ]
+              if subtrees:
+                  cmd += ["--subtrees", subtrees]
+              if dry_run:
+                  cmd.append("--dry-run")
+              print("Running:", " ".join(cmd))
+              subprocess.run(cmd, check=True)
+          PY
+
+      - name: Clean up temporary keys
+        if: always()
+        run: |
+          gpgconf --homedir /tmp/feed-gpg --kill all || true
+          rm -rf /tmp/feed-gpg ~/.ssh/id_pkg_sync
