@@ -1,7 +1,7 @@
 {
   "source": "git",
   "repository": "onekvm/onekvm-extension-tailscale",
-  "ref": "82fd87e24f93db4e7d9c64b57d67b0cd8fb8cfe7",
+  "ref": "400638397e074d52945558c84850b8c6f689ec73",
   "scope": "arch",
   "recipes": [
     "onekvm-extension-tailscale",
