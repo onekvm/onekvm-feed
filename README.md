@@ -1,75 +1,116 @@
-# onekvm-feed
+# OneKVM Package Feed Publisher
 
-English | [简体中文](README.zh-CN.md)
+GitOps control plane for the official OneKVM package feeds published at `https://pkg.onekvm.org`.
 
-Declarative GitOps package feed publisher for `https://pkg.onekvm.org`.
+## Directory Layout
 
-## Layout (`x.y.z`)
-
-Feed manifests are organized by system version hierarchy (`<x>.y.z/<x>.<y>.z/<x>.<y>.<z>`) and release channel:
+Each system version `<x>.<y>.<z>` and release channel (`preview` or `stable`) has its own directory with one base `feed.json` and **one JSON file per extension**:
 
 ```text
 feeds/
-└── 0.y.z/
-    └── 0.2.z/
-        └── 0.2.0/
-            ├── preview.json   # publishes to https://pkg.onekvm.org/preview/0.2.0/{packages,targets}/...
-            └── stable.json    # publishes to https://pkg.onekvm.org/0.2.0/{packages,targets}/...
+  0.y.z/
+    0.2.z/
+      0.2.0/
+        preview/
+          feed.json                # Distro pin, CPU architectures, target machines, sstate cache
+          extensions/
+            tailscale.json         # One extension per file (zero merge conflicts)
+            netbird.json
+        stable/
+          feed.json
+          extensions/
+            ...
 ```
 
-Published server layout (shared CPU architectures are never duplicated across boards):
+## Published Feed Layout (`https://pkg.onekvm.org`)
 
-```text
-https://pkg.onekvm.org/<preview/>0.2.0/
-├── packages/
-│   ├── all/                                 # allarch packages & extensions (plus onekvm-feed-metadata)
-│   ├── aarch64_cortex-a53/{main,extensions} # shared by NanoKVM Pro & NanoKVM Go
-│   ├── riscv64_c906/{main,extensions}       # NanoKVM / Cube
-│   ├── arm_cortex-a7t2hf-neon-vfpv4/{main,extensions} # PicoKVM
-│   └── x86_64_generic-v3/{main,extensions}  # QEMU x86-64
-└── targets/<product>/                       # board-specific kernel modules & hardware extensions
+- Preview channel: `https://pkg.onekvm.org/preview/<x>.<y>.<z>/`
+- Stable channel: `https://pkg.onekvm.org/<x>.<y>.<z>/`
+
+Under each `<channel>/<version>` prefix:
+
+- `packages/all/` — architecture-independent packages (`*_all.ipk`, `onekvm-feed-metadata`)
+- `packages/<arch>/main/` — shared CPU-arch runtime packages, `linux-libc-headers`, and companion binaries (`tailscale`, `ddns-go`, etc.)
+- `packages/<arch>/extensions/` — CPU-arch `onekvm-extension-*` packages
+- `targets/<product>/` — machine-specific packages (kernel modules, `kernel-devsrc`, machine-scoped extensions)
+
+## Dual-Source Extension Manifests
+
+Each file under `extensions/<ext_id>.json` supports two source modes:
+
+### 1. `source: "git"` — Build from source/tag directly in `onekvm-feed`
+
+Best for official extensions and effortless rebuilds when upgrading `<x>.<y>.<z>` (e.g. `0.2.0` → `0.3.0`):
+
+```json
+{
+  "source": "git",
+  "repository": "onekvm/onekvm-extension-tailscale",
+  "ref": "v1.106.4",
+  "scope": "arch",
+  "recipes": [
+    "onekvm-extension-tailscale",
+    "tailscale"
+  ]
+}
 ```
 
-No `.ipk` binaries are stored in Git. Each manifest records the exact extension GitHub Release tag, build scope (`arch`, `all`, or `machine`), and SHA-256 checksums for every `.ipk` asset.
+- `recipes` is optional and defaults to `["onekvm-extension-<ext_id>"]`.
+- `stable` requires a tag or 40-character commit SHA (floating branches like `main` are rejected).
+- Changed `source: "git"` extensions are grouped by build machine (at most 4 parallel runners for CPU-arch builds) and built cleanly via pinned `kas/components-extensions.lock` (no `.debug` PR suffix).
 
-## Publishing workflow
+### 2. `source: "release"` — Pull prebuilt `.ipk` from GitHub Releases
 
-All writes to `https://pkg.onekvm.org` go exclusively through `onekvm-feed` under the shared `pkg-feed-publish` concurrency queue and `feed-publish` environment:
+Best for external/third-party extensions or fast zero-build publishing from an existing GitHub Release:
 
-### A. Base feed (kernel modules, `kernel-devsrc`, headers, and optional distro tools)
+```json
+{
+  "source": "release",
+  "repository": "onekvm/onekvm-extension-tailscale",
+  "tag": "v1.106.4",
+  "scope": "arch",
+  "assets": {
+    "aarch64_cortex-a53": [
+      { "name": "onekvm-extension-tailscale_1.106.4-r12_aarch64_cortex-a53.ipk", "sha256": "..." }
+    ]
+  }
+}
+```
 
-Run **Actions → Build and Publish Base Feed (Kernel Modules & Headers)** (`publish-base.yml`):
-- Reads `distro_repo` and `distro_ref` from `feeds/<x>.y.z/<x>.<y>.z/<x>.<y>.<z>/<channel>.json`.
-- Builds kernel modules, `kernel-devsrc`, `linux-libc-headers`, and `onekvm-feed-metadata` across all target machines in parallel using the shared sstate mirror.
-- Signs and publishes `packages/all`, `packages/<arch>/main`, and `targets/<product>` to `pkg.onekvm.org`.
+## Helper Commands
 
-### B. Independent extensions
+```bash
+# Add or update a git-source extension
+python3 scripts/update-manifest.py \
+  --system-version 0.2.0 --channel preview --git \
+  --extension tailscale \
+  --repo onekvm/onekvm-extension-tailscale \
+  --ref v1.106.4 \
+  --scope arch \
+  --recipe onekvm-extension-tailscale --recipe tailscale
 
-1. Extension repositories tag `v*` and publish 4-architecture `.ipk` / `.ipks` assets plus `release-manifest.json` via `onekvm-actions`'s `publish-extension-release.yml`.
-2. Update the target manifest:
-   ```sh
-   python3 scripts/update-manifest.py \
-     --system-version 0.2.0 --channel preview \
-     --repo onekvm/onekvm-extension-tailscale --tag v1.106.4
-   ```
-3. Open a PR (`validate.yml` verifies schema, checksums, and unit tests).
-4. Merging into `main` runs `publish.yml` under a single global `concurrency` queue (`pkg-feed-publish`):
-   - Hydrates the current live baseline over HTTPS (`https://pkg.onekvm.org/...`) so base OS/kernel packages are preserved and write-only `rrsync` servers are supported.
-   - Maps CPU architectures to products (`aarch64_cortex-a53` → `nanokvm-pro` & `nanokvm-go`, etc.).
-   - Re-indexes with `opkg-make-index --checksum sha256`, enriches icons/sizes, checks monotonic transitions against the live baseline, signs `Packages.asc` with ECDSA P-256 (`OneKVM Release Feed`), and syncs to `pkg.onekvm.org`.
-5. Promote from `preview` to `stable`:
-   ```sh
-   python3 scripts/update-manifest.py \
-     --system-version 0.2.0 --channel stable \
-     --promote-from preview --extension tailscale
-   ```
+# Add or update a release-source extension from GitHub Release
+python3 scripts/update-manifest.py \
+  --system-version 0.2.0 --channel preview \
+  --repo onekvm/onekvm-extension-tailscale --tag v1.106.4
 
-## Required secrets (`feed-publish` environment)
+# Promote one or all extensions from preview to stable
+python3 scripts/update-manifest.py \
+  --system-version 0.2.0 --channel stable \
+  --promote-from preview --extension tailscale
 
-| Secret | Purpose |
-| --- | --- |
-| `ONEKVM_FEED_SIGNING_PRIVATE_KEY` | ASCII-armored ECDSA P-256 `OneKVM Release Feed` OpenPGP private key |
-| `ONEKVM_FEED_SIGNING_PASSPHRASE` | Optional key passphrase (empty if unprotected) |
-| `ONEKVM_PKG_SYNC_SSH_KEY` | Private SSH key for `pkg-sync` (`rrsync`) |
-| `ONEKVM_PKG_SYNC_HOST` | Origin host/IP for `pkg.onekvm.org` |
-| `ONEKVM_PKG_SYNC_PORT` | SSH port (default `9999`) |
+# Validate all feeds
+python3 scripts/validate-manifests.py
+```
+
+## Workflows & Secrets
+
+Both `publish.yml` (extensions) and `publish-base.yml` (5-machine kernel modules, `kernel-devsrc`, `linux-libc-headers`, and `onekvm-feed-metadata`) share the single-writer `pkg-feed-publish` concurrency queue and the `feed-publish` environment:
+
+| Secret | Scope | Purpose |
+| :--- | :--- | :--- |
+| `ONEKVM_SIGNING_PRIVATE_KEY` (or `ONEKVM_FEED_SIGNING_PRIVATE_KEY`) | Org or `feed-publish` | ECDSA P-256 OpenPGP feed signing key |
+| `ONEKVM_SIGNING_PRIVATE_KEY_PASSPHRASE` (optional) | Org or `feed-publish` | Passphrase if key is encrypted |
+| `ONEKVM_PKG_SYNC_SSH_KEY` | `feed-publish` | `pkg-sync` write-only rsync SSH private key |
+| `ONEKVM_PKG_SYNC_HOST` | `feed-publish` | Origin host (`38.9.99.26`) |
+| `ONEKVM_PKG_SYNC_PORT` | `feed-publish` | Origin SSH port (`9999`) |

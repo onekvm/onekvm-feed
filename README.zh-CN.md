@@ -1,73 +1,116 @@
-# onekvm-feed
+# OneKVM 软件源发布仓库（`onekvm-feed`）
 
-[English](README.md) | 简体中文
+OneKVM 官方软件源（`https://pkg.onekvm.org`）的 GitOps 控制与发布仓库。
 
-面向 `https://pkg.onekvm.org` 的声明式 GitOps 软件包源统一发布仓库。
+## 目录结构
 
-## 目录结构（按 `<x>.y.z/<x>.<y>.z/<x>.<y>.<z>` 层级存放）
+每个系统版本 `<x>.<y>.<z>` 与渠道（`preview` / `stable`）独立成目录，包含一份基础 `feed.json` 以及**每个扩展一个独立 JSON 文件**：
 
 ```text
 feeds/
-└── 0.y.z/
-    └── 0.2.z/
-        └── 0.2.0/
-            ├── preview.json   # 发布到 https://pkg.onekvm.org/preview/0.2.0/{packages,targets}/...
-            └── stable.json    # 发布到 https://pkg.onekvm.org/0.2.0/{packages,targets}/...
+  0.y.z/
+    0.2.z/
+      0.2.0/
+        preview/
+          feed.json                # 发行版固定提交、CPU 架构、机型列表与 sstate 缓存
+          extensions/
+            tailscale.json         # 一扩展一文件，PR 互不冲突
+            netbird.json
+        stable/
+          feed.json
+          extensions/
+            ...
 ```
 
-线上发布目录结构（通用 CPU 架构独立存放，Pro / Go 等同架构机型共享，不重复存储）：
+## 发布目录结构（`https://pkg.onekvm.org`）
 
-```text
-https://pkg.onekvm.org/<preview/>0.2.0/
-├── packages/
-│   ├── all/                                 # 架构无关包与扩展（含 onekvm-feed-metadata）
-│   ├── aarch64_cortex-a53/{main,extensions} # NanoKVM Pro 与 NanoKVM Go 共用
-│   ├── riscv64_c906/{main,extensions}       # NanoKVM / Cube
-│   ├── arm_cortex-a7t2hf-neon-vfpv4/{main,extensions} # PicoKVM
-│   └── x86_64_generic-v3/{main,extensions}  # QEMU x86-64
-└── targets/<product>/                       # 机型/内核专属包与硬件扩展
+- 预览渠道：`https://pkg.onekvm.org/preview/<x>.<y>.<z>/`
+- 稳定渠道：`https://pkg.onekvm.org/<x>.<y>.<z>/`
+
+各 `<渠道>/<版本>` 下按架构与机型分层：
+
+- `packages/all/` — 架构无关包（`*_all.ipk`、`onekvm-feed-metadata`）
+- `packages/<arch>/main/` — 通用 CPU 架构运行时包、`linux-libc-headers` 及扩展伴生二进制（如 `tailscale`、`ddns-go`）
+- `packages/<arch>/extensions/` — 通用 CPU 架构的 `onekvm-extension-*` 扩展包
+- `targets/<product>/` — 机型专属包（内核模块、`kernel-devsrc`、机型限定扩展）
+
+## 双模式扩展声明（同一目录混用）
+
+`extensions/<ext_id>.json` 支持两种来源模式：
+
+### 1. `source: "git"` — 由 `onekvm-feed` 拉取源码 / tag 直接编译并发布
+
+适合官方扩展，也方便系统升级（如 `0.2.0` → `0.3.0`）时批量重编：
+
+```json
+{
+  "source": "git",
+  "repository": "onekvm/onekvm-extension-tailscale",
+  "ref": "v1.106.4",
+  "scope": "arch",
+  "recipes": [
+    "onekvm-extension-tailscale",
+    "tailscale"
+  ]
+}
 ```
 
-仓库内**不存放 `.ipk` 二进制**，只记录各扩展的 GitHub Release tag、构建粒度（`arch` / `all` / `machine`）以及每个 `.ipk` 的 SHA-256 校验值。
+- `recipes` 可选，省略时默认为 `["onekvm-extension-<ext_id>"]`。
+- `stable` 渠道要求 `ref` 为 tag 或 40 位 commit SHA（禁止 `main` 等浮动分支）。
+- 变更的 `source: "git"` 扩展会**按构建机型分组**（通用架构最多 4 个 runner 并行），通过临时固定 `kas/components-extensions.lock` 产出无 `.debug` 后缀的干净正式 IPK。
 
-## 统一发布流程
+### 2. `source: "release"` — 拉取扩展仓库 GitHub Release 成品发布
 
-对 `https://pkg.onekvm.org` 的所有写入均**唯一**经由 `onekvm-feed` 完成，共享同一个全局串行队列（`concurrency: pkg-feed-publish`）和 `feed-publish` Environment 密钥：
+适合外部/第三方扩展，或已发布 GitHub Release 的扩展零编译快速同步：
 
-### A. 基础源（内核模块、`kernel-devsrc` 内核头、`linux-libc-headers` 及可选基础包）
+```json
+{
+  "source": "release",
+  "repository": "onekvm/onekvm-extension-tailscale",
+  "tag": "v1.106.4",
+  "scope": "arch",
+  "assets": {
+    "aarch64_cortex-a53": [
+      { "name": "onekvm-extension-tailscale_1.106.4-r12_aarch64_cortex-a53.ipk", "sha256": "..." }
+    ]
+  }
+}
+```
 
-在 GitHub Actions 运行 **Build and Publish Base Feed (Kernel Modules & Headers)**（[publish-base.yml](.github/workflows/publish-base.yml)）：
-- 自动读取 `feeds/<x>.y.z/<x>.<y>.z/<x>.<y>.<z>/<channel>.json` 中锁定的 `distro_repo` / `distro_ref`；
-- 利用共享 sstate 镜像 5 机型并行构建内核模块、`kernel-devsrc`、`linux-libc-headers`、`onekvm-feed-metadata`（可选勾选 `include_feed_tools` 一并编 `packagegroup-onekvm-feed-tools`）；
-- 汇总后用 `OneKVM Release Feed` P-256 签名并发布到 `packages/all`、`packages/<arch>/main` 与 `targets/<product>`。
+## 常用脚本命令
 
-### B. 独立扩展发布
+```bash
+# 新增或更新 git 源码构建扩展
+python3 scripts/update-manifest.py \
+  --system-version 0.2.0 --channel preview --git \
+  --extension tailscale \
+  --repo onekvm/onekvm-extension-tailscale \
+  --ref v1.106.4 \
+  --scope arch \
+  --recipe onekvm-extension-tailscale --recipe tailscale
 
-1. 扩展仓库打 `v*` tag，通过 `onekvm-actions` 的 `publish-extension-release.yml` 自动汇总各架构 `.ipk` / `.ipks` 与 `release-manifest.json` 并发布 GitHub Release。
-2. 更新对应版本与通道的清单：
-   ```sh
-   python3 scripts/update-manifest.py \
-     --system-version 0.2.0 --channel preview \
-     --repo onekvm/onekvm-extension-tailscale --tag v1.106.4
-   ```
-3. 提交 PR（`validate.yml` 自动校验清单格式、版本号路径一致性与单元测试）。
-4. 合并到 `main` 后，`publish.yml` 在全局唯一串行队列（`concurrency: pkg-feed-publish`）中执行：
-   - 通过公开 HTTPS 拉取线上现有基线（天然保留 distro 基础包/内核模块，并兼容只写 `rrsync` 服务器）；
-   - 按 CPU 架构自动映射到 5 个产品目录（如 `aarch64_cortex-a53` 同时写入 `nanokvm-pro` 与 `nanokvm-go`）；
-   - 重新生成 `Packages`（SHA-256）、补齐图标元数据、执行防降级/防误删检查、使用 `OneKVM Release Feed` ECDSA P-256 私钥签 `Packages.asc`，最后 `rsync --delete --mkpath` 推送到 `pkg.onekvm.org`。
-5. 从 `preview` 晋升到 `stable`：
-   ```sh
-   python3 scripts/update-manifest.py \
-     --system-version 0.2.0 --channel stable \
-     --promote-from preview --extension tailscale
-   ```
+# 从扩展 GitHub Release 导入 release 模式扩展
+python3 scripts/update-manifest.py \
+  --system-version 0.2.0 --channel preview \
+  --repo onekvm/onekvm-extension-tailscale --tag v1.106.4
 
-## `feed-publish` Environment 所需 Secrets
+# 将指定扩展从 preview 晋升到 stable
+python3 scripts/update-manifest.py \
+  --system-version 0.2.0 --channel stable \
+  --promote-from preview --extension tailscale
 
-| Secret | 用途 |
-| --- | --- |
-| `ONEKVM_FEED_SIGNING_PRIVATE_KEY` | `OneKVM Release Feed` ECDSA P-256 OpenPGP 私钥（ASCII-armored） |
-| `ONEKVM_FEED_SIGNING_PASSPHRASE` | 私钥口令（无口令可留空） |
-| `ONEKVM_PKG_SYNC_SSH_KEY` | `pkg-sync`（`rrsync`）专用 SSH 私钥 |
-| `ONEKVM_PKG_SYNC_HOST` | `pkg.onekvm.org` 源站地址/IP |
-| `ONEKVM_PKG_SYNC_PORT` | SSH 端口（默认 `9999`） |
+# 校验所有配置
+python3 scripts/validate-manifests.py
+```
+
+## 工作流与密钥
+
+`publish.yml`（扩展源发布）与 `publish-base.yml`（5 机型内核模块、`kernel-devsrc`、`linux-libc-headers`、`onekvm-feed-metadata`）共用 `pkg-feed-publish` 单写者并发队列与 `feed-publish` Environment：
+
+| Secret | 作用域 | 用途 |
+| :--- | :--- | :--- |
+| `ONEKVM_SIGNING_PRIVATE_KEY`（或 `ONEKVM_FEED_SIGNING_PRIVATE_KEY`） | 组织级或 `feed-publish` | ECDSA P-256 OpenPGP 源签名私钥 |
+| `ONEKVM_SIGNING_PRIVATE_KEY_PASSPHRASE`（可选） | 组织级或 `feed-publish` | 私钥口令 |
+| `ONEKVM_PKG_SYNC_SSH_KEY` | `feed-publish` | `pkg-sync` 只写 rsync SSH 私钥 |
+| `ONEKVM_PKG_SYNC_HOST` | `feed-publish` | 源站主机（`38.9.99.26`） |
+| `ONEKVM_PKG_SYNC_PORT` | `feed-publish` | 源站 SSH 端口（`9999`） |

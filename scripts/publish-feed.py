@@ -8,6 +8,7 @@ import gzip
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -15,6 +16,8 @@ import tempfile
 import urllib.error
 import urllib.request
 from pathlib import Path
+
+DEBUG_IPK_RE = re.compile(r"\.debug[0-9]{4}")
 
 
 def sha256_file(path: Path) -> str:
@@ -60,7 +63,9 @@ def download_verified(url: str, dest: Path, expected_sha256: str | None) -> None
         if expected_sha256 is not None:
             actual = sha256_file(tmp)
             if actual != expected_sha256:
-                raise ValueError(f"SHA-256 mismatch for {url}: expected {expected_sha256}, got {actual}")
+                raise ValueError(
+                    f"SHA-256 mismatch for {url}: expected {expected_sha256}, got {actual}"
+                )
         os.replace(tmp, dest)
     finally:
         tmp.unlink(missing_ok=True)
@@ -121,37 +126,117 @@ def resolve_product_for_machine(targets: dict[str, str], target_key: str) -> str
     raise ValueError(f"unknown target {target_key!r}")
 
 
-def collect_extension_subtrees(manifest: dict, only_subtrees: set[str] | None) -> dict[str, list[tuple[str, str, str, str]]]:
-    """Map relative subtree -> list of (repo, tag, filename, sha256)."""
-    targets = manifest["targets"]
-    by_subtree: dict[str, list[tuple[str, str, str, str]]] = {}
+def route_ipk_subtree(scope: str, target_key: str, filename: str, targets: dict[str, str]) -> str:
+    if scope == "all":
+        return "packages/all"
+    if scope == "arch":
+        if filename.endswith("_all.ipk"):
+            return "packages/all"
+        if filename.startswith("onekvm-extension-"):
+            return f"packages/{target_key}/extensions"
+        return f"packages/{target_key}/main"
+    if scope == "machine":
+        product = resolve_product_for_machine(targets, target_key)
+        return f"targets/{product}"
+    raise ValueError(f"unsupported scope {scope!r}")
 
-    for _ext_id, ext in manifest.get("extensions", {}).items():
+
+def load_channel(channel_dir: Path, only_extensions: set[str] | None) -> tuple[dict, dict[str, dict]]:
+    feed = json.loads((channel_dir / "feed.json").read_text(encoding="utf-8"))
+    ext_dir = channel_dir / "extensions"
+    extensions: dict[str, dict] = {}
+    if ext_dir.is_dir():
+        for ext_file in sorted(ext_dir.glob("*.json")):
+            ext_id = ext_file.stem
+            if only_extensions is not None and ext_id not in only_extensions:
+                continue
+            extensions[ext_id] = json.loads(ext_file.read_text(encoding="utf-8"))
+    if only_extensions is not None:
+        missing = sorted(only_extensions - set(extensions.keys()))
+        if missing:
+            raise FileNotFoundError(
+                f"requested extension(s) not found under {ext_dir}: {', '.join(missing)}"
+            )
+    return feed, extensions
+
+
+def collect_items(
+    *,
+    feed: dict,
+    extensions: dict[str, dict],
+    only_subtrees: set[str] | None,
+    git_builds_dir: Path | None,
+) -> dict[str, list[dict]]:
+    """Map relative subtree -> list of item descriptors (kind='release'|'git')."""
+    targets: dict[str, str] = feed["targets"]
+    arches: dict[str, str] = feed["arches"]
+    slug = f"{feed['system_version']}-{feed['channel']}"
+    by_subtree: dict[str, list[dict]] = {}
+
+    for ext_id, ext in sorted(extensions.items()):
+        source = ext["source"]
         scope = ext["scope"]
-        repo = ext["repository"]
-        tag = ext["tag"]
-        for target_key, items in ext["assets"].items():
-            for item in items:
-                name = item["name"]
-                sha = item["sha256"]
-                if scope == "all":
-                    subtree = "packages/all"
-                elif scope == "arch":
-                    if name.endswith("_all.ipk"):
-                        subtree = "packages/all"
-                    elif name.startswith("onekvm-extension-"):
-                        subtree = f"packages/{target_key}/extensions"
-                    else:
-                        subtree = f"packages/{target_key}/main"
-                elif scope == "machine":
-                    product = resolve_product_for_machine(targets, target_key)
-                    subtree = f"targets/{product}"
-                else:
-                    raise ValueError(f"unsupported scope {scope!r}")
+        if source == "release":
+            repo = ext["repository"]
+            tag = ext["tag"]
+            for target_key, items in ext["assets"].items():
+                for item in items:
+                    name = item["name"]
+                    sha = item["sha256"]
+                    if DEBUG_IPK_RE.search(name):
+                        raise ValueError(f"refusing debug-suffixed IPK in release feed: {name}")
+                    subtree = route_ipk_subtree(scope, target_key, name, targets)
+                    if only_subtrees is not None and subtree not in only_subtrees:
+                        continue
+                    by_subtree.setdefault(subtree, []).append(
+                        {"kind": "release", "repo": repo, "tag": tag, "name": name, "sha256": sha}
+                    )
+        elif source == "git":
+            if git_builds_dir is None:
+                raise ValueError(
+                    f"extension {ext_id!r} uses source='git', but --git-builds-dir was not provided"
+                )
+            if scope == "arch":
+                expected_targets = list(ext.get("arches") or arches.keys())
+            elif scope == "all":
+                expected_targets = ["all"]
+            elif scope == "machine":
+                raw_targets = ext.get("targets") or list(targets.keys())
+                expected_targets = [resolve_product_for_machine(targets, t) for t in raw_targets]
+            else:
+                raise ValueError(f"unsupported scope {scope!r}")
 
-                if only_subtrees is not None and subtree not in only_subtrees:
-                    continue
-                by_subtree.setdefault(subtree, []).append((repo, tag, name, sha))
+            for target_key in expected_targets:
+                candidates = [
+                    git_builds_dir / slug / ext_id / target_key,
+                    git_builds_dir / ext_id / target_key,
+                ]
+                # Also search downloaded per-machine artifact subdirectories (e.g. artifacts/git-ipks-<slug>-<machine>/<slug>/<ext>/<target>)
+                target_dirs = [d for d in candidates if d.is_dir()]
+                if not target_dirs:
+                    target_dirs = [
+                        p
+                        for p in sorted(git_builds_dir.glob(f"*/{slug}/{ext_id}/{target_key}"))
+                        if p.is_dir()
+                    ]
+                ipks: list[Path] = []
+                for d in target_dirs:
+                    ipks.extend(sorted(d.glob("*.ipk")))
+                if not ipks:
+                    raise FileNotFoundError(
+                        f"no built IPKs found for git extension {ext_id!r} target {target_key!r} under {git_builds_dir}"
+                    )
+                for ipk in ipks:
+                    if DEBUG_IPK_RE.search(ipk.name):
+                        raise ValueError(f"refusing debug-suffixed IPK from git build: {ipk.name}")
+                    subtree = route_ipk_subtree(scope, target_key, ipk.name, targets)
+                    if only_subtrees is not None and subtree not in only_subtrees:
+                        continue
+                    by_subtree.setdefault(subtree, []).append(
+                        {"kind": "git", "path": ipk, "name": ipk.name}
+                    )
+        else:
+            raise ValueError(f"unsupported source {source!r} for extension {ext_id!r}")
 
     return by_subtree
 
@@ -209,9 +294,10 @@ def hydrate_subtree(
         shutil.copy2(cached, sub_staged / fname)
 
 
-def publish_manifest(
+def publish_channel(
     *,
-    manifest: dict,
+    channel_dir: Path,
+    only_extensions: set[str] | None,
     only_subtrees: set[str] | None,
     cache_dir: Path,
     indexer: Path,
@@ -220,16 +306,23 @@ def publish_manifest(
     distro_dir: Path | None,
     local_baseline_root: Path | None,
     local_releases_dir: Path | None,
+    git_builds_dir: Path | None,
     dest: str | None,
     dry_run: bool,
 ) -> list[str]:
-    system_version = manifest["system_version"]
-    channel = manifest["channel"]
-    origin = manifest["origin"]
+    feed, extensions = load_channel(channel_dir, only_extensions)
+    system_version = feed["system_version"]
+    channel = feed["channel"]
+    origin = feed["origin"]
     prefix = "preview/" if channel == "preview" else ""
     rel_version = f"{prefix}{system_version}"
 
-    by_subtree = collect_extension_subtrees(manifest, only_subtrees)
+    by_subtree = collect_items(
+        feed=feed,
+        extensions=extensions,
+        only_subtrees=only_subtrees,
+        git_builds_dir=git_builds_dir,
+    )
     if not by_subtree:
         print("No matching extension subtrees to publish.")
         return []
@@ -267,19 +360,24 @@ def publish_manifest(
         for subtree, items in sorted(by_subtree.items()):
             sub_dir = staged_dir / subtree
             sub_dir.mkdir(parents=True, exist_ok=True)
-            for repo, tag, name, sha in items:
-                if local_releases_dir is not None:
-                    src = local_releases_dir / repo / tag / name
+            for item in items:
+                name = item["name"]
+                if item["kind"] == "git":
+                    shutil.copy2(item["path"], sub_dir / name)
+                elif local_releases_dir is not None:
+                    src = local_releases_dir / item["repo"] / item["tag"] / name
                     if not src.is_file():
                         raise FileNotFoundError(f"missing local release asset {src}")
                     actual = sha256_file(src)
-                    if actual != sha:
-                        raise ValueError(f"SHA-256 mismatch for {src}: expected {sha}, got {actual}")
+                    if actual != item["sha256"]:
+                        raise ValueError(
+                            f"SHA-256 mismatch for {src}: expected {item['sha256']}, got {actual}"
+                        )
                     shutil.copy2(src, sub_dir / name)
                 else:
-                    cached = cache_dir / "releases" / repo / tag / name
-                    url = f"https://github.com/{repo}/releases/download/{tag}/{name}"
-                    download_verified(url, cached, sha)
+                    cached = cache_dir / "releases" / item["repo"] / item["tag"] / name
+                    url = f"https://github.com/{item['repo']}/releases/download/{item['tag']}/{name}"
+                    download_verified(url, cached, item["sha256"])
                     shutil.copy2(cached, sub_dir / name)
 
         for subtree in all_hydrated:
@@ -306,10 +404,9 @@ def publish_manifest(
         for subtree in subtrees_to_publish:
             sub_dir = staged_dir / subtree
             pkg_index = sub_dir / "Packages"
-            with pkg_index.open("rb") as src, gzip.GzipFile(
-                filename="", mode="wb", fileobj=(sub_dir / "Packages.gz").open("wb"), mtime=0
-            ) as gz:
-                shutil.copyfileobj(src, gz)
+            with pkg_index.open("rb") as src, (sub_dir / "Packages.gz").open("wb") as raw_gz:
+                with gzip.GzipFile(filename="", mode="wb", fileobj=raw_gz, mtime=0) as gz:
+                    shutil.copyfileobj(src, gz)
             sign_index(gpg_home, signing_fpr, sub_dir)
 
         if distro_dir is not None:
@@ -362,7 +459,17 @@ def publish_manifest(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--manifest", type=Path, required=True)
+    parser.add_argument(
+        "--channel-dir",
+        type=Path,
+        required=True,
+        help="Path to feeds/<x>.y.z/<x>.<y>.z/<x>.<y>.<z>/<channel>",
+    )
+    parser.add_argument(
+        "--extensions",
+        default="",
+        help="Optional comma-separated extension ID filter (empty = all extensions in channel)",
+    )
     parser.add_argument(
         "--subtrees",
         default="",
@@ -372,9 +479,19 @@ def main() -> int:
     parser.add_argument("--gpg-key-id", default=None)
     parser.add_argument("--indexer", type=Path, default=None, help="Path to opkg-make-index")
     parser.add_argument("--distro-dir", type=Path, default=None, help="Path to onekvm-distro checkout")
-    parser.add_argument("--cache-dir", type=Path, default=Path(tempfile.gettempdir()) / "onekvm-feed-cache")
+    parser.add_argument(
+        "--cache-dir",
+        type=Path,
+        default=Path(tempfile.gettempdir()) / "onekvm-feed-cache",
+    )
     parser.add_argument("--local-baseline-root", type=Path, default=None)
     parser.add_argument("--local-releases-dir", type=Path, default=None)
+    parser.add_argument(
+        "--git-builds-dir",
+        type=Path,
+        default=None,
+        help="Directory holding IPKs built by build-git jobs",
+    )
     parser.add_argument("--dest", default=None, help="Publish destination (dir or rsync target)")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
@@ -386,13 +503,14 @@ def main() -> int:
             raise FileNotFoundError("opkg-make-index not found in PATH; pass --indexer")
         indexer = Path(found)
 
-    manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
     signing_fpr = resolve_p256_signing_key(args.gpg_home, args.gpg_key_id)
-    only = {s.strip() for s in args.subtrees.split(",") if s.strip()} if args.subtrees.strip() else None
+    only_exts = {e.strip() for e in args.extensions.split(",") if e.strip()} if args.extensions.strip() else None
+    only_subtrees = {s.strip() for s in args.subtrees.split(",") if s.strip()} if args.subtrees.strip() else None
 
-    publish_manifest(
-        manifest=manifest,
-        only_subtrees=only,
+    publish_channel(
+        channel_dir=args.channel_dir,
+        only_extensions=only_exts,
+        only_subtrees=only_subtrees,
         cache_dir=args.cache_dir,
         indexer=indexer,
         gpg_home=args.gpg_home,
@@ -400,6 +518,7 @@ def main() -> int:
         distro_dir=args.distro_dir,
         local_baseline_root=args.local_baseline_root,
         local_releases_dir=args.local_releases_dir,
+        git_builds_dir=args.git_builds_dir,
         dest=args.dest,
         dry_run=args.dry_run,
     )

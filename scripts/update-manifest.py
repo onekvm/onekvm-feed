@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Add, update, or promote an extension entry in feeds/<x>.y.z/<x>.<y>.z/<x>.<y>.<z>/{preview,stable}.json."""
+"""Create, update, or promote per-extension manifests under feeds/<x>.y.z/<x>.<y>.z/<x>.<y>.<z>/<channel>/extensions/."""
 
 from __future__ import annotations
 
@@ -9,15 +9,25 @@ import sys
 import urllib.request
 from pathlib import Path
 
+from pathlib import Path as _Path
 
-def manifest_path(feeds_dir: Path, system_version: str, channel: str) -> Path:
+sys.path.insert(0, str(_Path(__file__).resolve().parent))
+import importlib.util as _iu
+
+_VAL_SPEC = _iu.spec_from_file_location("validate_manifests", _Path(__file__).resolve().parent / "validate-manifests.py")
+assert _VAL_SPEC and _VAL_SPEC.loader
+_VAL = _iu.module_from_spec(_VAL_SPEC)
+_VAL_SPEC.loader.exec_module(_VAL)
+
+
+def channel_dir(feeds_dir: Path, system_version: str, channel: str) -> Path:
     parts = system_version.split(".")
     if len(parts) != 3 or not all(p.isdigit() for p in parts):
         raise ValueError(f"system_version must be x.y.z, got {system_version!r}")
     if channel not in ("preview", "stable"):
         raise ValueError(f"channel must be preview or stable, got {channel!r}")
     x, y, z = parts
-    return feeds_dir / f"{x}.y.z" / f"{x}.{y}.z" / f"{x}.{y}.{z}" / f"{channel}.json"
+    return feeds_dir / f"{x}.y.z" / f"{x}.{y}.z" / f"{x}.{y}.{z}" / channel
 
 
 def load_release_manifest(from_file: Path | None, repo: str | None, tag: str | None) -> dict:
@@ -30,10 +40,10 @@ def load_release_manifest(from_file: Path | None, repo: str | None, tag: str | N
         return json.loads(resp.read().decode("utf-8"))
 
 
-def apply_release(feed_file: Path, rel_manifest: dict) -> str:
-    data = json.loads(feed_file.read_text(encoding="utf-8"))
+def write_release_extension(chan_dir: Path, rel_manifest: dict) -> Path:
     ext_id = rel_manifest["extension_id"]
-    entry = {
+    entry: dict = {
+        "source": "release",
         "repository": rel_manifest["repository"],
         "tag": rel_manifest["tag"],
         "scope": rel_manifest["scope"],
@@ -41,27 +51,70 @@ def apply_release(feed_file: Path, rel_manifest: dict) -> str:
     }
     if rel_manifest.get("commit"):
         entry["commit"] = rel_manifest["commit"]
-    extensions = data.setdefault("extensions", {})
-    extensions[ext_id] = entry
-    data["extensions"] = dict(sorted(extensions.items()))
-    feed_file.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    return ext_id
+    ext_dir = chan_dir / "extensions"
+    ext_dir.mkdir(parents=True, exist_ok=True)
+    out = ext_dir / f"{ext_id}.json"
+    out.write_text(json.dumps(entry, indent=2) + "\n", encoding="utf-8")
+    return out
 
 
-def promote(src_file: Path, dst_file: Path, extension_ids: list[str] | None) -> list[str]:
-    src = json.loads(src_file.read_text(encoding="utf-8"))
-    dst = json.loads(dst_file.read_text(encoding="utf-8"))
-    src_exts = src.get("extensions", {})
-    dst_exts = dst.setdefault("extensions", {})
-    targets = extension_ids if extension_ids else sorted(src_exts.keys())
+def write_git_extension(
+    chan_dir: Path,
+    *,
+    ext_id: str,
+    repo: str,
+    ref: str,
+    scope: str,
+    recipes: list[str] | None = None,
+    packages: list[str] | None = None,
+    layer: str | None = None,
+) -> Path:
+    channel = chan_dir.name
+    if channel == "stable" and not _VAL.is_pinned_stable_ref(ref):
+        raise ValueError(f"stable channel requires a tag or 40-char commit SHA, got {ref!r}")
+    entry: dict = {
+        "source": "git",
+        "repository": repo,
+        "ref": ref,
+        "scope": scope,
+    }
+    if recipes:
+        entry["recipes"] = recipes
+    if packages:
+        entry["packages"] = packages
+    if layer and layer != "oe-recipes":
+        entry["layer"] = layer
+    ext_dir = chan_dir / "extensions"
+    ext_dir.mkdir(parents=True, exist_ok=True)
+    out = ext_dir / f"{ext_id}.json"
+    out.write_text(json.dumps(entry, indent=2) + "\n", encoding="utf-8")
+    return out
+
+
+def promote(src_chan: Path, dst_chan: Path, extension_ids: list[str] | None) -> list[str]:
+    src_ext_dir = src_chan / "extensions"
+    dst_ext_dir = dst_chan / "extensions"
+    if not src_ext_dir.is_dir():
+        raise FileNotFoundError(f"no extensions directory under {src_chan}")
+
+    available = {p.stem: p for p in sorted(src_ext_dir.glob("*.json"))}
+    targets = extension_ids if extension_ids else sorted(available.keys())
+    dst_ext_dir.mkdir(parents=True, exist_ok=True)
     promoted: list[str] = []
     for ext_id in targets:
-        if ext_id not in src_exts:
-            raise KeyError(f"extension {ext_id!r} not found in {src_file}")
-        dst_exts[ext_id] = src_exts[ext_id]
+        if ext_id not in available:
+            raise KeyError(f"extension {ext_id!r} not found in {src_ext_dir}")
+        payload = json.loads(available[ext_id].read_text(encoding="utf-8"))
+        if dst_chan.name == "stable" and payload.get("source") == "git":
+            ref = payload.get("ref", "")
+            if not _VAL.is_pinned_stable_ref(ref):
+                raise ValueError(
+                    f"cannot promote {ext_id!r} to stable with floating ref {ref!r}; pin a tag or 40-char commit SHA first"
+                )
+        (dst_ext_dir / f"{ext_id}.json").write_text(
+            json.dumps(payload, indent=2) + "\n", encoding="utf-8"
+        )
         promoted.append(ext_id)
-    dst["extensions"] = dict(sorted(dst_exts.items()))
-    dst_file.write_text(json.dumps(dst, indent=2) + "\n", encoding="utf-8")
     return promoted
 
 
@@ -74,36 +127,65 @@ def main() -> int:
     )
     parser.add_argument("--system-version", required=True, help="e.g. 0.2.0")
     parser.add_argument("--channel", required=True, choices=("preview", "stable"))
-    parser.add_argument("--from-file", type=Path, help="Local release-manifest.json path")
+
+    # Release-mode inputs
+    parser.add_argument("--from-file", type=Path, help="Local release-manifest.json path (source=release)")
     parser.add_argument("--repo", help="Extension GitHub repo (<owner>/<repo>)")
-    parser.add_argument("--tag", help="Extension GitHub Release tag (e.g. v1.106.4)")
+    parser.add_argument("--tag", help="Extension GitHub Release tag (source=release)")
+
+    # Git-mode inputs
+    parser.add_argument("--git", action="store_true", help="Write a source=git extension manifest")
+    parser.add_argument("--ref", help="Git tag, branch (preview only), or 40-char commit SHA (source=git)")
+    parser.add_argument("--scope", choices=("arch", "all", "machine"), default="arch")
+    parser.add_argument("--recipe", action="append", dest="recipes", help="BitBake recipe PN (repeatable)")
+    parser.add_argument("--package", action="append", dest="packages", help="Collected IPK name override (repeatable)")
+    parser.add_argument("--layer", default=None, help="OE layer path inside repo (default: oe-recipes)")
+
+    # Promotion inputs
     parser.add_argument(
         "--promote-from",
         choices=("preview", "stable"),
-        help="Promote entries from another channel of the same system_version",
+        help="Promote extension files from another channel of the same system_version",
     )
     parser.add_argument(
         "--extension",
         action="append",
         dest="extensions",
-        help="Extension ID to promote (repeatable; defaults to all when omitted)",
+        help="Extension ID (for --git or --promote-from; repeatable for promote)",
     )
     args = parser.parse_args()
 
-    dst_file = manifest_path(args.feeds_dir, args.system_version, args.channel)
-    if not dst_file.is_file():
-        print(f"error: manifest not found: {dst_file}", file=sys.stderr)
+    dst_chan = channel_dir(args.feeds_dir, args.system_version, args.channel)
+    if not (dst_chan / "feed.json").is_file():
+        print(f"error: feed.json not found under {dst_chan}", file=sys.stderr)
         return 1
 
     if args.promote_from:
-        src_file = manifest_path(args.feeds_dir, args.system_version, args.promote_from)
-        promoted = promote(src_file, dst_file, args.extensions)
-        print(f"Promoted {promoted} -> {dst_file}")
+        src_chan = channel_dir(args.feeds_dir, args.system_version, args.promote_from)
+        promoted = promote(src_chan, dst_chan, args.extensions)
+        print(f"Promoted {promoted} -> {dst_chan / 'extensions'}")
+        return 0
+
+    if args.git:
+        if not args.extensions or len(args.extensions) != 1 or not args.repo or not args.ref:
+            print("error: --git requires exactly one --extension, --repo, and --ref", file=sys.stderr)
+            return 2
+        out = write_git_extension(
+            dst_chan,
+            ext_id=args.extensions[0],
+            repo=args.repo,
+            ref=args.ref,
+            scope=args.scope,
+            recipes=args.recipes,
+            packages=args.packages,
+            layer=args.layer,
+        )
+        print(f"Wrote git extension manifest: {out}")
         return 0
 
     rel = load_release_manifest(args.from_file, args.repo, args.tag)
-    ext_id = apply_release(dst_file, rel)
-    print(f"Updated {ext_id} ({rel['tag']}) in {dst_file}")
+    out = write_release_extension(dst_chan, rel)
+    print(f"Wrote release extension manifest: {out}")
     return 0
 
 

@@ -18,12 +18,16 @@ on:
           - preview
           - stable
         default: "preview"
+      extensions:
+        description: "Optional comma-separated extension IDs (empty = all extensions in channel)"
+        type: string
+        default: ""
       subtrees:
         description: "Optional comma-separated subtree filter (empty = all touched subtrees)"
         type: string
         default: ""
       dry_run:
-        description: "Stage, verify, and sign without rsyncing to pkg.onekvm.org"
+        description: "Build, stage, verify, and sign without rsyncing to pkg.onekvm.org"
         type: boolean
         default: false
 
@@ -39,7 +43,10 @@ jobs:
   plan:
     runs-on: ubuntu-24.04
     outputs:
-      manifests: ${{ steps.discover.outputs.manifests }}
+      channels: ${{ steps.discover.outputs.channels }}
+      git_build_jobs: ${{ steps.discover.outputs.git_build_jobs }}
+      has_channels: ${{ steps.discover.outputs.has_channels }}
+      has_git_builds: ${{ steps.discover.outputs.has_git_builds }}
       distro_repo: ${{ steps.discover.outputs.distro_repo }}
       distro_ref: ${{ steps.discover.outputs.distro_ref }}
     steps:
@@ -51,59 +58,236 @@ jobs:
       - name: Validate all manifests
         run: python3 scripts/validate-manifests.py
 
-      - name: Determine manifests to publish
+      - name: Plan extension builds and feed publish
         id: discover
         env:
           EVENT_NAME: ${{ github.event_name }}
           INPUT_VERSION: ${{ inputs.system_version }}
           INPUT_CHANNEL: ${{ inputs.channel }}
+          INPUT_EXTENSIONS: ${{ inputs.extensions }}
         run: |
+          python3 scripts/plan-publish.py \
+            --event "$EVENT_NAME" \
+            --system-version "$INPUT_VERSION" \
+            --channel "$INPUT_CHANNEL" \
+            --extensions "$INPUT_EXTENSIONS"
+
+  build-git:
+    name: Build git extensions (${{ matrix.job_id }})
+    needs: [plan]
+    if: needs.plan.outputs.has_git_builds == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.plan.outputs.git_build_jobs) }}
+    defaults:
+      run:
+        working-directory: workspace/onekvm-distro
+    env:
+      GIT_TERMINAL_PROMPT: "0"
+      ONEKVM_DISABLE_PRIVATE_LAYER: "1"
+      ONEKVM_DISABLE_DEV_REPOS: "1"
+      ONEKVM_SEED_GIT_MIRRORS: "0"
+      ONEKVM_SSTATE_DAYS: "7"
+      ONEKVM_BB_PRESSURE_MAX_MEMORY: "0"
+      ONEKVM_RELEASE_CHANNEL: ${{ matrix.channel }}
+      ONEKVM_SSTATE_MIRRORS: ${{ matrix.sstate_mirrors }}
+      ONEKVM_BB_HASHSERVE_UPSTREAM: ${{ matrix.hashserve_upstream }}
+    steps:
+      - name: Free disk space for OpenEmbedded
+        working-directory: ${{ github.workspace }}
+        run: |
+          sudo rm -rf -- /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h "$PWD"
+          docker info >/dev/null
+
+      - name: Check out onekvm-feed helpers
+        uses: actions/checkout@v7
+        with:
+          path: feed-repo
+          sparse-checkout: |
+            scripts/pin-component-lock.py
+          persist-credentials: false
+
+      - name: Check out onekvm-distro
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ matrix.distro_repo }}
+          ref: ${{ matrix.distro_ref }}
+          path: workspace/onekvm-distro
+          persist-credentials: false
+
+      - name: Cache base OE layer repositories
+        uses: actions/cache@v6
+        with:
+          path: |
+            workspace/onekvm-distro/.oe/bitbake
+            workspace/onekvm-distro/.oe/openembedded-core
+            workspace/onekvm-distro/.oe/meta-openembedded
+            workspace/onekvm-distro/.oe/meta-rauc
+          key: oe-base-layers-v1-${{ hashFiles('workspace/onekvm-distro/kas/base.yml') }}
+          restore-keys: |
+            oe-base-layers-v1-
+
+      - name: Check out and pin git extension sources
+        id: pin
+        env:
+          EXTENSIONS_JSON: ${{ toJson(matrix.extensions) }}
+          WORKSPACE_ROOT: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
           python3 - <<'PY'
           import json, os, subprocess
           from pathlib import Path
 
-          event = os.environ["EVENT_NAME"]
-          if event == "workflow_dispatch":
-              x, y, z = os.environ["INPUT_VERSION"].split(".")
-              manifests = [f"feeds/{x}.y.z/{x}.{y}.z/{x}.{y}.{z}/{os.environ['INPUT_CHANNEL']}.json"]
-          else:
-              has_parent = subprocess.run(
-                  ["git", "rev-parse", "--verify", "--quiet", "HEAD~1"],
-                  stdout=subprocess.DEVNULL,
-                  stderr=subprocess.DEVNULL,
-              ).returncode == 0
-              if has_parent:
-                  out = subprocess.check_output(
-                      ["git", "diff", "--name-only", "HEAD~1", "HEAD", "--", "feeds/"],
-                      text=True,
+          exts = json.loads(os.environ["EXTENSIONS_JSON"])
+          ws = Path(os.environ["WORKSPACE_ROOT"]) / "workspace"
+          pin_script = Path(os.environ["WORKSPACE_ROOT"]) / "feed-repo/scripts/pin-component-lock.py"
+          lock_file = ws / "onekvm-distro/kas/components-extensions.lock"
+
+          cloned = {}
+          all_recipes = []
+          seen_recipes = set()
+
+          for ext in exts:
+              repo = ext["repository"]
+              repo_name = ext["repo_name"]
+              ref = ext["ref"]
+              dest = ws / repo_name
+              if repo_name not in cloned:
+                  subprocess.run(
+                      ["git", "clone", f"https://github.com/{repo}.git", str(dest)],
+                      check=True,
                   )
-                  candidates = [
-                      line.strip() for line in out.splitlines()
-                      if line.strip().endswith(".json") and Path(line.strip()).is_file()
-                  ]
+                  checked_out = False
+                  for candidate in (ref, f"origin/{ref}"):
+                      res = subprocess.run(
+                          ["git", "-C", str(dest), "checkout", "--detach", candidate],
+                          stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL,
+                      )
+                      if res.returncode == 0:
+                          checked_out = True
+                          break
+                  if not checked_out:
+                      raise RuntimeError(f"failed to checkout ref {ref!r} in {repo}")
+                  commit = subprocess.check_output(
+                      ["git", "-C", str(dest), "rev-parse", "HEAD"], text=True
+                  ).strip()
+                  cloned[repo_name] = commit
               else:
-                  candidates = [str(p) for p in sorted(Path("feeds").rglob("*.json"))]
-              manifests = sorted(
-                  mf for mf in candidates
-                  if json.loads(Path(mf).read_text()).get("extensions")
-              )
+                  commit = cloned[repo_name]
 
-          if not manifests:
-              print("No feed manifests changed; nothing to publish.")
-              with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
-                  fh.write("manifests=[]\ndistro_repo=\ndistro_ref=\n")
-              raise SystemExit(0)
+              cmd = [
+                  "python3",
+                  str(pin_script),
+                  "--lock-file",
+                  str(lock_file),
+                  "--key",
+                  ext["ext_id"],
+                  "--repo-name",
+                  repo_name,
+                  "--commit",
+                  commit,
+                  "--recipes",
+                  " ".join(ext["recipes"]),
+                  "--layer",
+                  ext["layer"],
+              ]
+              if ext.get("additional_targets"):
+                  cmd += ["--additional-targets", " ".join(ext["additional_targets"])]
+              subprocess.run(cmd, check=True)
+              print(f"Pinned {ext['ext_id']} ({repo} @ {ref} -> {commit[:12]})")
 
-          first = json.loads(Path(manifests[0]).read_text())
-          with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
-              fh.write(f"manifests={json.dumps(manifests)}\n")
-              fh.write(f"distro_repo={first['distro_repo']}\n")
-              fh.write(f"distro_ref={first['distro_ref']}\n")
+              for pn in ext["recipes"]:
+                  if pn not in seen_recipes:
+                      seen_recipes.add(pn)
+                      all_recipes.append(pn)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"recipes={' '.join(all_recipes)}\n")
           PY
 
+      - name: Build clean release extension IPKs
+        env:
+          MACHINE_ID: ${{ matrix.machine }}
+          RECIPES: ${{ steps.pin.outputs.recipes }}
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2086
+          make CONF= ONEKVM_MACHINE="$MACHINE_ID" build package $RECIPES
+
+      - name: Collect and verify built IPKs
+        env:
+          MACHINE_ID: ${{ matrix.machine }}
+          CHANNEL_SLUG: ${{ matrix.channel_slug }}
+          EXTENSIONS_JSON: ${{ toJson(matrix.extensions) }}
+          STAGED_ROOT: ${{ github.workspace }}/staged
+        run: |
+          set -euo pipefail
+          config=$(make CONF= ONEKVM_MACHINE="$MACHINE_ID" config show)
+          build_dir=$(printf '%s\n' "$config" | sed -n 's/^KAS_BUILD_DIR=//p')
+          export IPK_ROOT=".oe/${build_dir#/work/}/tmp/deploy/ipk"
+          python3 - <<'PY'
+          import json, os, re, shutil
+          from pathlib import Path
+
+          DEBUG_RE = re.compile(r"\.debug[0-9]{4}")
+          SKIP_SUFFIXES = ("-dbg_", "-dev_", "-src_", "-doc_", "-ptest_", "-staticdev_")
+
+          ipk_root = Path(os.environ["IPK_ROOT"])
+          staged_root = Path(os.environ["STAGED_ROOT"])
+          slug = os.environ["CHANNEL_SLUG"]
+          exts = json.loads(os.environ["EXTENSIONS_JSON"])
+
+          all_ipks = sorted(ipk_root.rglob("*.ipk"))
+          for ext in exts:
+              ext_id = ext["ext_id"]
+              scope = ext["scope"]
+              target_id = ext["target_id"]
+              packages = ext["packages"]
+              out_dir = staged_root / slug / ext_id / target_id
+              out_dir.mkdir(parents=True, exist_ok=True)
+
+              copied = []
+              for pn in packages:
+                  prefix = f"{pn}_"
+                  for ipk in all_ipks:
+                      name = ipk.name
+                      if not name.startswith(prefix):
+                          continue
+                      if any(bad in name for bad in SKIP_SUFFIXES):
+                          continue
+                      if DEBUG_RE.search(name):
+                          raise RuntimeError(f"clean release build produced debug-suffixed IPK: {name}")
+                      if scope == "arch" and not (name.endswith(f"_{target_id}.ipk") or name.endswith("_all.ipk")):
+                          raise RuntimeError(
+                              f"{ext_id}: {name} is not {target_id} or allarch; use scope='machine'"
+                          )
+                      if scope == "all" and not name.endswith("_all.ipk"):
+                          raise RuntimeError(f"{ext_id}: {name} is not an allarch IPK")
+                      shutil.copy2(ipk, out_dir / name)
+                      copied.append(name)
+
+              if not copied:
+                  raise RuntimeError(f"no IPKs collected for {ext_id} ({packages}) under {ipk_root}")
+              print(f"[{slug}/{ext_id}/{target_id}] collected {len(copied)} IPK(s): {', '.join(copied)}")
+          PY
+
+      - name: Upload built git extension IPKs
+        uses: actions/upload-artifact@v7
+        with:
+          name: git-ipks-${{ matrix.job_id }}
+          path: ${{ github.workspace }}/staged
+          if-no-files-found: error
+          compression-level: 0
+
   publish:
-    needs: [plan]
-    if: needs.plan.outputs.manifests != '[]'
+    name: Sign and publish feeds to pkg.onekvm.org
+    needs: [plan, build-git]
+    if: always() && !cancelled() && needs.plan.outputs.has_channels == 'true' && (needs.build-git.result == 'success' || needs.build-git.result == 'skipped')
     runs-on: ubuntu-24.04
     environment: feed-publish
     steps:
@@ -123,6 +307,13 @@ jobs:
             scripts/enrich-extension-icons.py
             scripts/feed_policy.py
           persist-credentials: false
+
+      - name: Download built git extension IPKs
+        if: needs.plan.outputs.has_git_builds == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          pattern: git-ipks-*
+          path: git-builds
 
       - name: Install opkg-utils and tools
         run: |
@@ -145,7 +336,7 @@ jobs:
           mkdir -p /tmp/feed-gpg ~/.ssh
           chmod 700 /tmp/feed-gpg ~/.ssh
           if [ -z "$SIGNING_PRIVATE_KEY" ]; then
-            echo "error: missing secret ONEKVM_FEED_SIGNING_PRIVATE_KEY" >&2
+            echo "error: missing secret ONEKVM_FEED_SIGNING_PRIVATE_KEY (or ONEKVM_SIGNING_PRIVATE_KEY)" >&2
             exit 1
           fi
           printf '%s\n' "$SIGNING_PRIVATE_KEY" | \
@@ -173,26 +364,31 @@ jobs:
 
       - name: Stage, verify, sign, and publish feeds
         env:
-          MANIFESTS_JSON: ${{ needs.plan.outputs.manifests }}
+          CHANNELS_JSON: ${{ needs.plan.outputs.channels }}
+          HAS_GIT_BUILDS: ${{ needs.plan.outputs.has_git_builds }}
           SUBTREES: ${{ inputs.subtrees }}
           DRY_RUN: ${{ inputs.dry_run }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
           import json, os, subprocess
-          manifests = json.loads(os.environ["MANIFESTS_JSON"])
+          channels = json.loads(os.environ["CHANNELS_JSON"])
+          has_git = os.environ.get("HAS_GIT_BUILDS") == "true"
           subtrees = os.environ.get("SUBTREES", "")
           dry_run = os.environ.get("DRY_RUN", "false") == "true"
-          for mf in manifests:
+          for ch in channels:
               cmd = [
                   "python3",
                   "feed-repo/scripts/publish-feed.py",
-                  "--manifest", f"feed-repo/{mf}",
+                  "--channel-dir", f"feed-repo/{ch['channel_dir']}",
+                  "--extensions", ",".join(ch["extensions"]),
                   "--gpg-home", "/tmp/feed-gpg",
                   "--indexer", "/tmp/opkg-utils/opkg-make-index",
                   "--distro-dir", "onekvm-distro",
                   "--dest", "pkg-sync@pkg.onekvm.org:/",
               ]
+              if has_git:
+                  cmd += ["--git-builds-dir", "git-builds"]
               if subtrees:
                   cmd += ["--subtrees", subtrees]
               if dry_run:

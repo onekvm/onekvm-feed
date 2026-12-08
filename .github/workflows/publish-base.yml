@@ -15,7 +15,7 @@ on:
           - stable
         default: "preview"
       machines:
-        description: "Optional JSON array of machines (empty = all targets in manifest)"
+        description: "Optional JSON array of machines (empty = all targets in feed.json)"
         type: string
         default: ""
       include_feed_tools:
@@ -42,6 +42,8 @@ jobs:
     outputs:
       distro_repo: ${{ steps.resolve.outputs.distro_repo }}
       distro_ref: ${{ steps.resolve.outputs.distro_ref }}
+      sstate_mirrors: ${{ steps.resolve.outputs.sstate_mirrors }}
+      hashserve_upstream: ${{ steps.resolve.outputs.hashserve_upstream }}
       machines: ${{ steps.resolve.outputs.machines }}
     steps:
       - uses: actions/checkout@v7
@@ -51,7 +53,7 @@ jobs:
       - name: Validate manifests
         run: python3 scripts/validate-manifests.py
 
-      - name: Resolve manifest settings
+      - name: Resolve feed.json settings
         id: resolve
         env:
           SYS_VER: ${{ inputs.system_version }}
@@ -63,8 +65,8 @@ jobs:
           from pathlib import Path
 
           x, y, z = os.environ["SYS_VER"].split(".")
-          mf_path = Path(f"feeds/{x}.y.z/{x}.{y}.z/{x}.{y}.{z}/{os.environ['CHANNEL']}.json")
-          data = json.loads(mf_path.read_text())
+          mf_path = Path(f"feeds/{x}.y.z/{x}.{y}.z/{x}.{y}.{z}/{os.environ['CHANNEL']}/feed.json")
+          data = json.loads(mf_path.read_text(encoding="utf-8"))
 
           override = os.environ.get("MACHINES_OVERRIDE", "").strip()
           if override:
@@ -72,9 +74,11 @@ jobs:
           else:
               machines = list(data["targets"].values())
 
-          with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
               fh.write(f"distro_repo={data['distro_repo']}\n")
               fh.write(f"distro_ref={data['distro_ref']}\n")
+              fh.write(f"sstate_mirrors={data.get('sstate_mirrors', '')}\n")
+              fh.write(f"hashserve_upstream={data.get('hashserve_upstream', '')}\n")
               fh.write(f"machines={json.dumps(machines)}\n")
           PY
 
@@ -96,8 +100,8 @@ jobs:
       ONEKVM_DISABLE_DEV_REPOS: "1"
       ONEKVM_SEED_GIT_MIRRORS: "0"
       ONEKVM_SSTATE_DAYS: "7"
-      ONEKVM_SSTATE_MIRRORS: "https://ca-2.servarica.sstate.onekvm.org/0.2.0-preview/PATH;downloadfilename=PATH"
-      ONEKVM_BB_HASHSERVE_UPSTREAM: "wss://ca-2.servarica.sstate.onekvm.org/_hashserv"
+      ONEKVM_SSTATE_MIRRORS: ${{ needs.plan.outputs.sstate_mirrors }}
+      ONEKVM_BB_HASHSERVE_UPSTREAM: ${{ needs.plan.outputs.hashserve_upstream }}
 
     steps:
       - name: Free disk space for OpenEmbedded
@@ -228,7 +232,7 @@ jobs:
           mkdir -p /tmp/feed-gpg ~/.ssh
           chmod 700 /tmp/feed-gpg ~/.ssh
           if [ -z "$SIGNING_PRIVATE_KEY" ]; then
-            echo "error: missing secret ONEKVM_FEED_SIGNING_PRIVATE_KEY" >&2
+            echo "error: missing secret ONEKVM_FEED_SIGNING_PRIVATE_KEY (or ONEKVM_SIGNING_PRIVATE_KEY)" >&2
             exit 1
           fi
           printf '%s\n' "$SIGNING_PRIVATE_KEY" | \

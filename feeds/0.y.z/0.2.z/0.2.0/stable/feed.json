@@ -1,0 +1,24 @@
+{
+  "schema_version": 2,
+  "system_version": "0.2.0",
+  "channel": "stable",
+  "origin": "https://pkg.onekvm.org",
+  "distro_repo": "onekvm/onekvm-distro",
+  "distro_ref": "ed431945a6d5bbd225f93c3f7aad040767a36ada",
+  "arches": {
+    "riscv64_c906": "onekvm-nanokvm",
+    "aarch64_cortex-a53": "onekvm-nanokvm-pro",
+    "arm_cortex-a7t2hf-neon-vfpv4": "onekvm-picokvm",
+    "x86_64_generic-v3": "onekvm-qemux86-64"
+  },
+  "all_arch_machine": "onekvm-qemux86-64",
+  "targets": {
+    "nanokvm": "onekvm-nanokvm",
+    "nanokvm-pro": "onekvm-nanokvm-pro",
+    "nanokvm-go": "onekvm-nanokvm-go",
+    "picokvm": "onekvm-picokvm",
+    "qemux86-64": "onekvm-qemux86-64"
+  },
+  "sstate_mirrors": "https://ca-2.servarica.sstate.onekvm.org/0.2.0-preview/PATH;downloadfilename=PATH",
+  "hashserve_upstream": "wss://ca-2.servarica.sstate.onekvm.org/_hashserv"
+}
