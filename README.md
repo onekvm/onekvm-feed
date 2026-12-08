@@ -13,8 +13,21 @@ feeds/
 └── 0.y.z/
     └── 0.2.z/
         └── 0.2.0/
-            ├── preview.json   # publishes to https://pkg.onekvm.org/preview/<product>/0.2.0/
-            └── stable.json    # publishes to https://pkg.onekvm.org/<product>/0.2.0/
+            ├── preview.json   # publishes to https://pkg.onekvm.org/preview/0.2.0/{packages,targets}/...
+            └── stable.json    # publishes to https://pkg.onekvm.org/0.2.0/{packages,targets}/...
+```
+
+Published server layout (shared CPU architectures are never duplicated across boards):
+
+```text
+https://pkg.onekvm.org/<preview/>0.2.0/
+├── packages/
+│   ├── all/                                 # allarch packages & extensions (plus onekvm-feed-metadata)
+│   ├── aarch64_cortex-a53/{main,extensions} # shared by NanoKVM Pro & NanoKVM Go
+│   ├── riscv64_c906/{main,extensions}       # NanoKVM / Cube
+│   ├── arm_cortex-a7t2hf-neon-vfpv4/{main,extensions} # PicoKVM
+│   └── x86_64_generic-v3/{main,extensions}  # QEMU x86-64
+└── targets/<product>/                       # board-specific kernel modules & hardware extensions
 ```
 
 No `.ipk` binaries are stored in Git. Each manifest records the exact extension GitHub Release tag, build scope (`arch`, `all`, or `machine`), and SHA-256 checksums for every `.ipk` asset.

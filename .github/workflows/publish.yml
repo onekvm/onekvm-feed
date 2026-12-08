@@ -18,8 +18,8 @@ on:
           - preview
           - stable
         default: "preview"
-      products:
-        description: "Optional comma-separated product filter (empty = all)"
+      subtrees:
+        description: "Optional comma-separated subtree filter (empty = all touched subtrees)"
         type: string
         default: ""
       dry_run:
@@ -174,14 +174,14 @@ jobs:
       - name: Stage, verify, sign, and publish feeds
         env:
           MANIFESTS_JSON: ${{ needs.plan.outputs.manifests }}
-          PRODUCTS: ${{ inputs.products }}
+          SUBTREES: ${{ inputs.subtrees }}
           DRY_RUN: ${{ inputs.dry_run }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
           import json, os, subprocess
           manifests = json.loads(os.environ["MANIFESTS_JSON"])
-          products = os.environ.get("PRODUCTS", "")
+          subtrees = os.environ.get("SUBTREES", "")
           dry_run = os.environ.get("DRY_RUN", "false") == "true"
           for mf in manifests:
               cmd = [
@@ -193,8 +193,8 @@ jobs:
                   "--distro-dir", "onekvm-distro",
                   "--dest", "pkg-sync@pkg.onekvm.org:/",
               ]
-              if products:
-                  cmd += ["--products", products]
+              if subtrees:
+                  cmd += ["--subtrees", subtrees]
               if dry_run:
                   cmd.append("--dry-run")
               print("Running:", " ".join(cmd))

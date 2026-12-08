@@ -31,15 +31,11 @@ def validate_manifest_file(path: Path, feeds_root: Path) -> list[str]:
 
     m = VER_LEAF_RE.fullmatch(parts[2])
     if not m:
-        errors.append(
-            f"{rel}: version directory {parts[2]!r} must match <x>.<y>.<z>"
-        )
+        errors.append(f"{rel}: version directory {parts[2]!r} must match <x>.<y>.<z>")
         return errors
     x, y, z = m.groups()
     if parts[0] != f"{x}.y.z" or parts[1] != f"{x}.{y}.z":
-        errors.append(
-            f"{rel}: parent directories must be {x}.y.z/{x}.{y}.z/{x}.{y}.{z}"
-        )
+        errors.append(f"{rel}: parent directories must be {x}.y.z/{x}.{y}.z/{x}.{y}.{z}")
         return errors
 
     expected_ver = f"{x}.{y}.{z}"
@@ -56,8 +52,8 @@ def validate_manifest_file(path: Path, feeds_root: Path) -> list[str]:
     if not isinstance(data, dict):
         return [f"{rel}: root must be a JSON object"]
 
-    if data.get("schema_version") != 1:
-        errors.append(f"{rel}: schema_version must be 1")
+    if data.get("schema_version") != 2:
+        errors.append(f"{rel}: schema_version must be 2")
     if data.get("system_version") != expected_ver:
         errors.append(
             f"{rel}: system_version {data.get('system_version')!r} != path version {expected_ver!r}"
@@ -76,27 +72,18 @@ def validate_manifest_file(path: Path, feeds_root: Path) -> list[str]:
     if not isinstance(distro_ref, str) or not distro_ref.strip():
         errors.append(f"{rel}: distro_ref must be non-empty")
 
-    products = data.get("products")
-    if not isinstance(products, dict) or not products:
-        errors.append(f"{rel}: products must be a non-empty object")
+    arches = data.get("arches")
+    if not isinstance(arches, list) or not arches or not all(isinstance(a, str) and a for a in arches):
+        errors.append(f"{rel}: arches must be a non-empty list of strings")
         return errors
+    known_arches = set(arches)
 
-    known_arches: set[str] = set()
-    known_machines: set[str] = set()
-    for prod, spec in products.items():
-        if not isinstance(spec, dict):
-            errors.append(f"{rel}: product {prod!r} must be an object")
-            continue
-        machine = spec.get("machine")
-        arch = spec.get("arch")
-        if not isinstance(machine, str) or not machine:
-            errors.append(f"{rel}: product {prod!r} missing machine")
-        else:
-            known_machines.add(machine)
-        if not isinstance(arch, str) or not arch:
-            errors.append(f"{rel}: product {prod!r} missing arch")
-        else:
-            known_arches.add(arch)
+    targets = data.get("targets")
+    if not isinstance(targets, dict) or not targets:
+        errors.append(f"{rel}: targets must be a non-empty object")
+        return errors
+    known_products = set(targets.keys())
+    known_machines = set(targets.values())
 
     extensions = data.get("extensions")
     if not isinstance(extensions, dict):
@@ -125,9 +112,11 @@ def validate_manifest_file(path: Path, feeds_root: Path) -> list[str]:
             if scope == "arch" and target not in known_arches:
                 errors.append(f"{rel}: extension {ext_id!r} unknown arch {target!r}")
             elif scope == "all" and target != "all":
-                errors.append(f"{rel}: extension {ext_id!r} scope=all requires target 'all', got {target!r}")
-            elif scope == "machine" and target not in known_machines and target not in products:
-                errors.append(f"{rel}: extension {ext_id!r} unknown machine/product {target!r}")
+                errors.append(
+                    f"{rel}: extension {ext_id!r} scope=all requires target 'all', got {target!r}"
+                )
+            elif scope == "machine" and target not in known_products and target not in known_machines:
+                errors.append(f"{rel}: extension {ext_id!r} unknown target {target!r}")
             if not isinstance(items, list) or not items:
                 errors.append(f"{rel}: extension {ext_id!r} target {target!r} must list at least one asset")
                 continue

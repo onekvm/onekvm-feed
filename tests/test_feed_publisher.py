@@ -141,7 +141,7 @@ class ManifestValidationAndUpdateTests(unittest.TestCase):
 
 @unittest.skipUnless(INDEXER.is_file() and DISTRO.is_dir(), "requires local opkg-make-index and onekvm-distro")
 class PublishFeedEndToEndTests(unittest.TestCase):
-    def test_publishes_arch_mapped_extensions_preserving_baseline_and_verifying_p256(self):
+    def test_publishes_separated_arch_all_and_target_feeds_with_p256(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             gpg_home = root / "gpg"
@@ -166,34 +166,61 @@ class PublishFeedEndToEndTests(unittest.TestCase):
                 capture_output=True,
             )
             try:
-                # 1. Seed a baseline feed for nanokvm-pro & nanokvm-go (both aarch64_cortex-a53)
+                # 1. Seed a baseline feed under preview/0.2.0/{packages/all,packages/aarch64_cortex-a53/main}
                 baseline = root / "baseline"
-                for prod in ("nanokvm-pro", "nanokvm-go"):
-                    main_dir = baseline / f"preview/{prod}/0.2.0/main"
-                    make_ipk(main_dir, "onekvm-feed-metadata", "1.0-r0", "all")
-                    subprocess.run(
-                        [str(INDEXER), "--checksum", "sha256", "-f", "-p", "Packages", "."],
-                        cwd=main_dir,
-                        check=True,
-                        capture_output=True,
-                    )
+                all_base = baseline / "preview/0.2.0/packages/all"
+                make_ipk(all_base, "onekvm-feed-metadata", "1.0-r0", "all")
+                subprocess.run(
+                    [str(INDEXER), "--checksum", "sha256", "-f", "-p", "Packages", "."],
+                    cwd=all_base,
+                    check=True,
+                    capture_output=True,
+                )
+                a53_main = baseline / "preview/0.2.0/packages/aarch64_cortex-a53/main"
+                make_ipk(a53_main, "iperf3", "3.21-r0", "aarch64_cortex-a53")
+                subprocess.run(
+                    [str(INDEXER), "--checksum", "sha256", "-f", "-p", "Packages", "."],
+                    cwd=a53_main,
+                    check=True,
+                    capture_output=True,
+                )
 
-                # 2. Seed local release IPKs for Tailscale (arch=aarch64_cortex-a53) + an allarch extension
+                # 2. Seed local releases: arch (Tailscale), all (demo-all), machine (nanokvm-oled)
                 releases = root / "releases"
                 ts_dir = releases / "onekvm/onekvm-extension-tailscale/v1.106.4"
                 ts_ext = make_ipk(ts_dir, "onekvm-extension-tailscale", "1.106.4-r12", "aarch64_cortex-a53")
                 ts_bin = make_ipk(ts_dir, "tailscale", "1.106.4-r0.onekvm1", "aarch64_cortex-a53")
 
+                all_dir = releases / "onekvm/onekvm-extension-demo/v1.0.0"
+                all_ext = make_ipk(all_dir, "onekvm-extension-demo", "1.0.0-r0", "all")
+
+                oled_dir = releases / "onekvm/onekvm-extension-nanokvm-oled/v1.0.0"
+                oled_ext = make_ipk(oled_dir, "onekvm-extension-nanokvm-oled", "1.0.0-r0", "onekvm_nanokvm")
+
                 manifest = json.loads((ROOT / "feeds/0.y.z/0.2.z/0.2.0/preview.json").read_text())
-                manifest["extensions"]["tailscale"] = {
-                    "repository": "onekvm/onekvm-extension-tailscale",
-                    "tag": "v1.106.4",
-                    "scope": "arch",
-                    "assets": {
-                        "aarch64_cortex-a53": [
-                            {"name": ts_ext.name, "sha256": sha256(ts_ext)},
-                            {"name": ts_bin.name, "sha256": sha256(ts_bin)},
-                        ]
+                manifest["extensions"] = {
+                    "tailscale": {
+                        "repository": "onekvm/onekvm-extension-tailscale",
+                        "tag": "v1.106.4",
+                        "scope": "arch",
+                        "assets": {
+                            "aarch64_cortex-a53": [
+                                {"name": ts_ext.name, "sha256": sha256(ts_ext)},
+                                {"name": ts_bin.name, "sha256": sha256(ts_bin)},
+                            ]
+                        },
+                    },
+                    "demo": {
+                        "repository": "onekvm/onekvm-extension-demo",
+                        "tag": "v1.0.0",
+                        "scope": "all",
+                        "assets": {"all": [{"name": all_ext.name, "sha256": sha256(all_ext)}]},
+                    },
+                    "nanokvm-oled": {
+                        "repository": "onekvm/onekvm-extension-nanokvm-oled",
+                        "tag": "v1.0.0",
+                        "scope": "machine",
+                        "assets": {"nanokvm": [{"name": oled_ext.name, "sha256": sha256(oled_ext)}]},
                     },
                 }
                 mf_path = root / "preview.json"
@@ -206,8 +233,6 @@ class PublishFeedEndToEndTests(unittest.TestCase):
                         str(ROOT / "scripts/publish-feed.py"),
                         "--manifest",
                         str(mf_path),
-                        "--products",
-                        "nanokvm-pro,nanokvm-go",
                         "--gpg-home",
                         str(gpg_home),
                         "--indexer",
@@ -226,31 +251,43 @@ class PublishFeedEndToEndTests(unittest.TestCase):
                 )
                 self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
 
-                # Both nanokvm-pro AND nanokvm-go received the shared aarch64_cortex-a53 packages
-                for prod in ("nanokvm-pro", "nanokvm-go"):
-                    pub = dest / f"preview/{prod}/0.2.0"
-                    main_idx = (pub / "main/Packages").read_text()
-                    ext_idx = (pub / "onekvm-extensions/Packages").read_text()
-                    self.assertIn("Package: onekvm-feed-metadata\n", main_idx)
-                    self.assertIn("Package: tailscale\n", main_idx)
-                    self.assertIn("Version: 1.106.4-r0.onekvm1\n", main_idx)
-                    self.assertIn("Package: onekvm-extension-tailscale\n", ext_idx)
-                    # Verify ECDSA P-256 signature on both channels
-                    for ch in ("main", "onekvm-extensions"):
-                        idx = pub / ch / "Packages"
-                        subprocess.run(
-                            ["gpg", "--homedir", str(gpg_home), "--verify", str(idx) + ".asc", str(idx)],
-                            check=True,
-                            capture_output=True,
-                        )
-                        pkts = subprocess.run(
-                            ["gpg", "--list-packets", str(idx) + ".asc"],
-                            check=True,
-                            capture_output=True,
-                            text=True,
-                        ).stdout
-                        self.assertIn(":signature packet: algo 19,", pkts)
-                        self.assertIn("digest algo 8,", pkts)
+                pub = dest / "preview/0.2.0"
+                # packages/all retained onekvm-feed-metadata + added allarch demo extension
+                all_idx = (pub / "packages/all/Packages").read_text()
+                self.assertIn("Package: onekvm-feed-metadata\n", all_idx)
+                self.assertIn("Package: onekvm-extension-demo\n", all_idx)
+                # packages/aarch64_cortex-a53/main retained iperf3 + added tailscale
+                main_idx = (pub / "packages/aarch64_cortex-a53/main/Packages").read_text()
+                self.assertIn("Package: iperf3\n", main_idx)
+                self.assertIn("Package: tailscale\n", main_idx)
+                # packages/aarch64_cortex-a53/extensions has onekvm-extension-tailscale (single shared copy!)
+                ext_idx = (pub / "packages/aarch64_cortex-a53/extensions/Packages").read_text()
+                self.assertIn("Package: onekvm-extension-tailscale\n", ext_idx)
+                # targets/nanokvm has board-specific oled extension
+                tgt_idx = (pub / "targets/nanokvm/Packages").read_text()
+                self.assertIn("Package: onekvm-extension-nanokvm-oled\n", tgt_idx)
+
+                # Verify ECDSA P-256 signature on every published subtree
+                for sub in (
+                    "packages/all",
+                    "packages/aarch64_cortex-a53/main",
+                    "packages/aarch64_cortex-a53/extensions",
+                    "targets/nanokvm",
+                ):
+                    idx = pub / sub / "Packages"
+                    subprocess.run(
+                        ["gpg", "--homedir", str(gpg_home), "--verify", str(idx) + ".asc", str(idx)],
+                        check=True,
+                        capture_output=True,
+                    )
+                    pkts = subprocess.run(
+                        ["gpg", "--list-packets", str(idx) + ".asc"],
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                    ).stdout
+                    self.assertIn(":signature packet: algo 19,", pkts)
+                    self.assertIn("digest algo 8,", pkts)
             finally:
                 subprocess.run(["gpgconf", "--homedir", str(gpg_home), "--kill", "all"], check=False)
 

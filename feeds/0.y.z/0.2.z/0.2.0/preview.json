@@ -1,31 +1,22 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "system_version": "0.2.0",
   "channel": "preview",
   "origin": "https://pkg.onekvm.org",
   "distro_repo": "onekvm/onekvm-distro",
-  "distro_ref": "8ee51b5d62efe3104bbc0244607955779648c2c0",
-  "products": {
-    "nanokvm": {
-      "machine": "onekvm-nanokvm",
-      "arch": "riscv64_c906"
-    },
-    "nanokvm-pro": {
-      "machine": "onekvm-nanokvm-pro",
-      "arch": "aarch64_cortex-a53"
-    },
-    "nanokvm-go": {
-      "machine": "onekvm-nanokvm-go",
-      "arch": "aarch64_cortex-a53"
-    },
-    "picokvm": {
-      "machine": "onekvm-picokvm",
-      "arch": "arm_cortex-a7t2hf-neon-vfpv4"
-    },
-    "qemux86-64": {
-      "machine": "onekvm-qemux86-64",
-      "arch": "x86_64_generic-v3"
-    }
+  "distro_ref": "f0757e222d87683d04a1371b022521c26a0eeee2",
+  "arches": [
+    "riscv64_c906",
+    "aarch64_cortex-a53",
+    "arm_cortex-a7t2hf-neon-vfpv4",
+    "x86_64_generic-v3"
+  ],
+  "targets": {
+    "nanokvm": "onekvm-nanokvm",
+    "nanokvm-pro": "onekvm-nanokvm-pro",
+    "nanokvm-go": "onekvm-nanokvm-go",
+    "picokvm": "onekvm-picokvm",
+    "qemux86-64": "onekvm-qemux86-64"
   },
   "extensions": {}
 }

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage, verify, sign (ECDSA P-256), and publish OneKVM feeds from feeds/<x>.y.z/<x>.<y>.z/<x>.<y>.<z>/<channel>.json."""
+"""Stage, verify, sign (ECDSA P-256), and publish separated CPU-arch and target feeds."""
 
 from __future__ import annotations
 
@@ -15,8 +15,6 @@ import tempfile
 import urllib.error
 import urllib.request
 from pathlib import Path
-
-CHANNELS = ("main", "onekvm", "onekvm-extensions")
 
 
 def sha256_file(path: Path) -> str:
@@ -47,15 +45,6 @@ def parse_packages_stanzas(text: str) -> list[dict[str, str]]:
     if current:
         stanzas.append(current)
     return stanzas
-
-
-def channel_for_ipk(filename: str, machine: str) -> str:
-    if filename.startswith("onekvm-extension-"):
-        return "onekvm-extensions"
-    machine_arch = machine.replace("-", "_")
-    if filename.endswith(f"_{machine_arch}.ipk"):
-        return "onekvm"
-    return "main"
 
 
 def download_verified(url: str, dest: Path, expected_sha256: str | None) -> None:
@@ -99,9 +88,9 @@ def resolve_p256_signing_key(gpg_home: Path, key_id: str | None) -> str:
     return fprs[0]
 
 
-def sign_index(gpg_home: Path, signing_fpr: str, channel_dir: Path) -> None:
-    packages = channel_dir / "Packages"
-    sig = channel_dir / "Packages.asc"
+def sign_index(gpg_home: Path, signing_fpr: str, directory: Path) -> None:
+    packages = directory / "Packages"
+    sig = directory / "Packages.asc"
     subprocess.run(
         [
             "gpg",
@@ -123,168 +112,107 @@ def sign_index(gpg_home: Path, signing_fpr: str, channel_dir: Path) -> None:
     )
 
 
-def write_channel_metadata(
-    staged: Path,
+def resolve_product_for_machine(targets: dict[str, str], target_key: str) -> str:
+    if target_key in targets:
+        return target_key
+    for product, machine in targets.items():
+        if machine == target_key:
+            return product
+    raise ValueError(f"unknown target {target_key!r}")
+
+
+def collect_extension_subtrees(manifest: dict, only_subtrees: set[str] | None) -> dict[str, list[tuple[str, str, str, str]]]:
+    """Map relative subtree -> list of (repo, tag, filename, sha256)."""
+    targets = manifest["targets"]
+    by_subtree: dict[str, list[tuple[str, str, str, str]]] = {}
+
+    for _ext_id, ext in manifest.get("extensions", {}).items():
+        scope = ext["scope"]
+        repo = ext["repository"]
+        tag = ext["tag"]
+        for target_key, items in ext["assets"].items():
+            for item in items:
+                name = item["name"]
+                sha = item["sha256"]
+                if scope == "all":
+                    subtree = "packages/all"
+                elif scope == "arch":
+                    if name.endswith("_all.ipk"):
+                        subtree = "packages/all"
+                    elif name.startswith("onekvm-extension-"):
+                        subtree = f"packages/{target_key}/extensions"
+                    else:
+                        subtree = f"packages/{target_key}/main"
+                elif scope == "machine":
+                    product = resolve_product_for_machine(targets, target_key)
+                    subtree = f"targets/{product}"
+                else:
+                    raise ValueError(f"unsupported scope {scope!r}")
+
+                if only_subtrees is not None and subtree not in only_subtrees:
+                    continue
+                by_subtree.setdefault(subtree, []).append((repo, tag, name, sha))
+
+    return by_subtree
+
+
+def hydrate_subtree(
     *,
     origin: str,
-    rel_path: str,
-    product: str,
-    system_version: str,
-    machine: str,
-    channel: str,
-    present_channels: list[str],
-    has_extensions: bool,
-) -> None:
-    base = f"{origin.rstrip('/')}/{rel_path}"
-    lines = [
-        f"# Example opkg feed for {product} {system_version}",
-        "# Install as /etc/opkg/onekvm-feed.conf on devices that already run this system version.",
-        "# Channels: main (tune + all), onekvm (machine), onekvm-extensions.",
-        "# Marketplace custom sources use /etc/opkg/onekvm-ext-{name}.conf (one source per file).",
-        "# Critical system components are updated only through signed sqfs system images.",
-        "#",
-        f"src onekvm-metadata {base}/main",
-    ]
-    for ch in present_channels:
-        lines.append(f"src onekvm-{ch} {base}/{ch}")
-    if has_extensions:
-        lines.append(f"src onekvm-extensions {base}/onekvm-extensions")
-    (staged / "feeds.conf.example").write_text("\n".join(lines) + "\n", encoding="utf-8")
-
-    meta = {
-        "format": "onekvm-feed-channel",
-        "version": 1,
-        "product": product,
-        "system_version": system_version,
-        "machine": machine,
-        "release_channel": channel,
-        "base_url": base,
-        "channels": present_channels,
-        "extensions_path": "onekvm-extensions" if has_extensions else None,
-        "system_update": "sqfs",
-        "notes": (
-            "Optional runtime and development IPKs (no dbg/src/doc/ptest or critical system components). "
-            "Public dirs are main/onekvm plus onekvm-extensions/. "
-            "Critical components and system version changes require a signed sqfs system update."
-        ),
-    }
-    (staged / "channel.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
-
-
-def hydrate_baseline(
-    *,
-    origin: str,
-    rel_path: str,
+    rel_version: str,
+    subtree: str,
     baseline_dir: Path,
     staged_dir: Path,
     cache_dir: Path,
     local_baseline_root: Path | None,
 ) -> None:
-    for ch in CHANNELS:
-        ch_base = baseline_dir / ch
-        ch_staged = staged_dir / ch
-        text: str | None = None
+    sub_base = baseline_dir / subtree
+    sub_staged = staged_dir / subtree
+    text: str | None = None
 
-        if local_baseline_root is not None:
-            local_pkg = local_baseline_root / rel_path / ch / "Packages"
-            if local_pkg.is_file():
-                text = local_pkg.read_text(encoding="utf-8")
-                ch_base.mkdir(parents=True, exist_ok=True)
-                (ch_base / "Packages").write_text(text, encoding="utf-8")
-                ch_staged.mkdir(parents=True, exist_ok=True)
-                for stanza in parse_packages_stanzas(text):
-                    fname = Path(stanza.get("Filename", "")).name
-                    if not fname:
-                        continue
-                    src = local_pkg.parent / fname
-                    if src.is_file():
-                        shutil.copy2(src, ch_staged / fname)
+    if local_baseline_root is not None:
+        local_pkg = local_baseline_root / rel_version / subtree / "Packages"
+        if local_pkg.is_file():
+            text = local_pkg.read_text(encoding="utf-8")
+            sub_base.mkdir(parents=True, exist_ok=True)
+            (sub_base / "Packages").write_text(text, encoding="utf-8")
+            sub_staged.mkdir(parents=True, exist_ok=True)
+            for stanza in parse_packages_stanzas(text):
+                fname = Path(stanza.get("Filename", "")).name
+                if not fname:
+                    continue
+                src = local_pkg.parent / fname
+                if src.is_file():
+                    shutil.copy2(src, sub_staged / fname)
+        return
+
+    url = f"{origin.rstrip('/')}/{rel_version}/{subtree}/Packages"
+    try:
+        with urllib.request.urlopen(url, timeout=30) as resp:
+            text = resp.read().decode("utf-8")
+    except urllib.error.HTTPError as err:
+        if err.code == 404:
+            return
+        raise RuntimeError(f"HTTP {err.code} fetching baseline {url}") from err
+
+    sub_base.mkdir(parents=True, exist_ok=True)
+    (sub_base / "Packages").write_text(text, encoding="utf-8")
+    sub_staged.mkdir(parents=True, exist_ok=True)
+    for stanza in parse_packages_stanzas(text):
+        fname = Path(stanza.get("Filename", "")).name
+        if not fname:
             continue
-
-        url = f"{origin.rstrip('/')}/{rel_path}/{ch}/Packages"
-        try:
-            with urllib.request.urlopen(url, timeout=30) as resp:
-                text = resp.read().decode("utf-8")
-        except urllib.error.HTTPError as err:
-            if err.code == 404:
-                continue
-            raise RuntimeError(f"HTTP {err.code} fetching baseline {url}") from err
-
-        ch_base.mkdir(parents=True, exist_ok=True)
-        (ch_base / "Packages").write_text(text, encoding="utf-8")
-        ch_staged.mkdir(parents=True, exist_ok=True)
-        for stanza in parse_packages_stanzas(text):
-            fname = Path(stanza.get("Filename", "")).name
-            if not fname:
-                continue
-            sha = stanza.get("SHA256sum")
-            cached = cache_dir / "baseline" / rel_path / ch / fname
-            ipk_url = f"{origin.rstrip('/')}/{rel_path}/{ch}/{fname}"
-            download_verified(ipk_url, cached, sha)
-            shutil.copy2(cached, ch_staged / fname)
+        sha = stanza.get("SHA256sum")
+        cached = cache_dir / "baseline" / rel_version / subtree / fname
+        ipk_url = f"{origin.rstrip('/')}/{rel_version}/{subtree}/{fname}"
+        download_verified(ipk_url, cached, sha)
+        shutil.copy2(cached, sub_staged / fname)
 
 
-def overlay_extensions(
+def publish_manifest(
     *,
     manifest: dict,
-    product: str,
-    machine: str,
-    arch: str,
-    staged_dir: Path,
-    cache_dir: Path,
-    local_releases_dir: Path | None,
-) -> int:
-    count = 0
-    for ext_id, ext in manifest.get("extensions", {}).items():
-        scope = ext["scope"]
-        repo = ext["repository"]
-        tag = ext["tag"]
-        assets = ext["assets"]
-
-        selected_targets: list[str] = []
-        if scope == "arch":
-            if arch in assets:
-                selected_targets.append(arch)
-        elif scope == "all":
-            if "all" in assets:
-                selected_targets.append("all")
-        elif scope == "machine":
-            for candidate in (machine, product):
-                if candidate in assets:
-                    selected_targets.append(candidate)
-
-        for target in selected_targets:
-            for item in assets[target]:
-                name = item["name"]
-                sha = item["sha256"]
-                ch = channel_for_ipk(name, machine)
-                ch_dir = staged_dir / ch
-                ch_dir.mkdir(parents=True, exist_ok=True)
-
-                if local_releases_dir is not None:
-                    src = local_releases_dir / repo / tag / name
-                    if not src.is_file():
-                        raise FileNotFoundError(f"missing local release asset {src}")
-                    actual = sha256_file(src)
-                    if actual != sha:
-                        raise ValueError(
-                            f"SHA-256 mismatch for {src}: expected {sha}, got {actual}"
-                        )
-                    shutil.copy2(src, ch_dir / name)
-                else:
-                    cached = cache_dir / "releases" / repo / tag / name
-                    url = f"https://github.com/{repo}/releases/download/{tag}/{name}"
-                    download_verified(url, cached, sha)
-                    shutil.copy2(cached, ch_dir / name)
-                count += 1
-    return count
-
-
-def build_product_feed(
-    *,
-    manifest: dict,
-    product: str,
-    work_root: Path,
+    only_subtrees: set[str] | None,
     cache_dir: Path,
     indexer: Path,
     gpg_home: Path,
@@ -294,148 +222,152 @@ def build_product_feed(
     local_releases_dir: Path | None,
     dest: str | None,
     dry_run: bool,
-) -> Path:
-    spec = manifest["products"][product]
-    machine = spec["machine"]
-    arch = spec["arch"]
+) -> list[str]:
     system_version = manifest["system_version"]
     channel = manifest["channel"]
     origin = manifest["origin"]
     prefix = "preview/" if channel == "preview" else ""
-    rel_path = f"{prefix}{product}/{system_version}"
+    rel_version = f"{prefix}{system_version}"
 
-    prod_root = work_root / product
-    baseline_dir = prod_root / "baseline"
-    staged_dir = prod_root / "staged"
-    baseline_dir.mkdir(parents=True, exist_ok=True)
-    staged_dir.mkdir(parents=True, exist_ok=True)
+    by_subtree = collect_extension_subtrees(manifest, only_subtrees)
+    if not by_subtree:
+        print("No matching extension subtrees to publish.")
+        return []
 
-    hydrate_baseline(
-        origin=origin,
-        rel_path=rel_path,
-        baseline_dir=baseline_dir,
-        staged_dir=staged_dir,
-        cache_dir=cache_dir,
-        local_baseline_root=local_baseline_root,
-    )
-    ext_added = overlay_extensions(
-        manifest=manifest,
-        product=product,
-        machine=machine,
-        arch=arch,
-        staged_dir=staged_dir,
-        cache_dir=cache_dir,
-        local_releases_dir=local_releases_dir,
-    )
+    # When publishing an arch's extensions/, also hydrate its sibling main/
+    # so enrich-extension-icons.py can compute companion Installed-Size.
+    enrich_helpers: set[str] = set()
+    for subtree in list(by_subtree.keys()):
+        if subtree.startswith("packages/") and subtree.endswith("/extensions"):
+            sibling_main = subtree[: -len("/extensions")] + "/main"
+            if sibling_main not in by_subtree:
+                enrich_helpers.add(sibling_main)
 
-    present_main_channels: list[str] = []
-    has_extensions = False
-    for ch in CHANNELS:
-        ch_dir = staged_dir / ch
-        ipks = sorted(ch_dir.glob("*.ipk")) if ch_dir.is_dir() else []
-        if not ipks:
-            if ch_dir.is_dir():
-                shutil.rmtree(ch_dir)
-            continue
-        subprocess.run(
-            [str(indexer), "--checksum", "sha256", "-f", "-p", "Packages", "."],
-            cwd=ch_dir,
-            check=True,
-            capture_output=True,
-        )
-        (ch_dir / "Packages.stamps").unlink(missing_ok=True)
-        if ch == "onekvm-extensions":
-            has_extensions = True
-        else:
-            present_main_channels.append(ch)
+    subtrees_to_publish = sorted(by_subtree.keys())
+    all_hydrated = sorted(set(subtrees_to_publish) | enrich_helpers)
 
-    if not present_main_channels and not has_extensions:
-        print(f"[{product}] empty feed (no baseline and no matching extensions); skipping")
-        return staged_dir
+    with tempfile.TemporaryDirectory(prefix="onekvm-feed-publish-") as tmp:
+        root = Path(tmp)
+        baseline_dir = root / "baseline"
+        staged_dir = root / "staged"
+        baseline_dir.mkdir(parents=True)
+        staged_dir.mkdir(parents=True)
 
-    if distro_dir is not None:
-        enrich = distro_dir / "scripts/enrich-extension-icons.py"
-        if enrich.is_file():
-            subprocess.run([sys.executable, str(enrich), str(staged_dir)], check=True)
-
-    for ch in CHANNELS:
-        ch_dir = staged_dir / ch
-        pkg_index = ch_dir / "Packages"
-        if not pkg_index.is_file():
-            continue
-        with pkg_index.open("rb") as src, gzip.GzipFile(
-            filename="", mode="wb", fileobj=(ch_dir / "Packages.gz").open("wb"), mtime=0
-        ) as gz:
-            shutil.copyfileobj(src, gz)
-        sign_index(gpg_home, signing_fpr, ch_dir)
-
-    write_channel_metadata(
-        staged_dir,
-        origin=origin,
-        rel_path=rel_path,
-        product=product,
-        system_version=system_version,
-        machine=machine,
-        channel=channel,
-        present_channels=sorted(present_main_channels),
-        has_extensions=has_extensions,
-    )
-
-    if distro_dir is not None:
-        transition = distro_dir / "scripts/check-feed-transition.py"
-        if transition.is_file():
-            subprocess.run(
-                [
-                    sys.executable,
-                    str(transition),
-                    str(baseline_dir),
-                    str(staged_dir),
-                    "--opkg-lib",
-                    str(indexer.parent),
-                ],
-                check=True,
+        for subtree in all_hydrated:
+            hydrate_subtree(
+                origin=origin,
+                rel_version=rel_version,
+                subtree=subtree,
+                baseline_dir=baseline_dir,
+                staged_dir=staged_dir,
+                cache_dir=cache_dir,
+                local_baseline_root=local_baseline_root,
             )
 
-    print(
-        f"[{product}] staged {rel_path}: channels={present_main_channels} "
-        f"extensions={'yes' if has_extensions else 'no'} overlaid_ipks={ext_added}"
-    )
+        for subtree, items in sorted(by_subtree.items()):
+            sub_dir = staged_dir / subtree
+            sub_dir.mkdir(parents=True, exist_ok=True)
+            for repo, tag, name, sha in items:
+                if local_releases_dir is not None:
+                    src = local_releases_dir / repo / tag / name
+                    if not src.is_file():
+                        raise FileNotFoundError(f"missing local release asset {src}")
+                    actual = sha256_file(src)
+                    if actual != sha:
+                        raise ValueError(f"SHA-256 mismatch for {src}: expected {sha}, got {actual}")
+                    shutil.copy2(src, sub_dir / name)
+                else:
+                    cached = cache_dir / "releases" / repo / tag / name
+                    url = f"https://github.com/{repo}/releases/download/{tag}/{name}"
+                    download_verified(url, cached, sha)
+                    shutil.copy2(cached, sub_dir / name)
 
-    if dest and not dry_run:
-        if "://" in dest or ":" in dest:
-            if dest.endswith(":") or dest.endswith(":/"):
-                remote_dest = f"{dest}{rel_path}"
-            else:
-                remote_dest = f"{dest.rstrip('/')}/{rel_path}"
-            subprocess.run(
-                [
-                    "rsync",
-                    "-a",
-                    "--delete",
-                    "--mkpath",
-                    "--chmod=Du=rwx,Dg=rx,Do=rx,Fu=rw,Fg=r,Fo=r",
-                    f"{staged_dir}/",
-                    f"{remote_dest}/",
-                ],
-                check=True,
-            )
-            print(f"[{product}] published -> {remote_dest}/")
-        else:
-            local_dest = Path(dest) / rel_path
-            local_dest.mkdir(parents=True, exist_ok=True)
-            subprocess.run(
-                ["rsync", "-a", "--delete", f"{staged_dir}/", f"{local_dest}/"],
-                check=True,
-            )
-            print(f"[{product}] published -> {local_dest}/")
+        for subtree in all_hydrated:
+            sub_dir = staged_dir / subtree
+            if not sub_dir.is_dir():
+                continue
+            ipks = sorted(sub_dir.glob("*.ipk"))
+            if ipks:
+                subprocess.run(
+                    [str(indexer), "--checksum", "sha256", "-f", "-p", "Packages", "."],
+                    cwd=sub_dir,
+                    check=True,
+                    capture_output=True,
+                )
+                (sub_dir / "Packages.stamps").unlink(missing_ok=True)
+            elif subtree in subtrees_to_publish:
+                (sub_dir / "Packages").write_text("", encoding="utf-8")
 
-    return staged_dir
+        if distro_dir is not None:
+            enrich = distro_dir / "scripts/enrich-extension-icons.py"
+            if enrich.is_file():
+                subprocess.run([sys.executable, str(enrich), str(staged_dir)], check=True)
+
+        for subtree in subtrees_to_publish:
+            sub_dir = staged_dir / subtree
+            pkg_index = sub_dir / "Packages"
+            with pkg_index.open("rb") as src, gzip.GzipFile(
+                filename="", mode="wb", fileobj=(sub_dir / "Packages.gz").open("wb"), mtime=0
+            ) as gz:
+                shutil.copyfileobj(src, gz)
+            sign_index(gpg_home, signing_fpr, sub_dir)
+
+        if distro_dir is not None:
+            transition = distro_dir / "scripts/check-feed-transition.py"
+            if transition.is_file():
+                subprocess.run(
+                    [
+                        sys.executable,
+                        str(transition),
+                        str(baseline_dir),
+                        str(staged_dir),
+                        "--opkg-lib",
+                        str(indexer.parent),
+                    ],
+                    check=True,
+                )
+
+        for subtree in subtrees_to_publish:
+            print(f"[{rel_version}/{subtree}] staged & signed (ECDSA P-256)")
+            if dest and not dry_run:
+                if "://" in dest or ":" in dest:
+                    if dest.endswith(":") or dest.endswith(":/"):
+                        remote_dest = f"{dest}{rel_version}/{subtree}"
+                    else:
+                        remote_dest = f"{dest.rstrip('/')}/{rel_version}/{subtree}"
+                    subprocess.run(
+                        [
+                            "rsync",
+                            "-a",
+                            "--delete",
+                            "--mkpath",
+                            "--chmod=Du=rwx,Dg=rx,Do=rx,Fu=rw,Fg=r,Fo=r",
+                            f"{staged_dir / subtree}/",
+                            f"{remote_dest}/",
+                        ],
+                        check=True,
+                    )
+                    print(f"[{rel_version}/{subtree}] published -> {remote_dest}/")
+                else:
+                    local_dest = Path(dest) / rel_version / subtree
+                    local_dest.mkdir(parents=True, exist_ok=True)
+                    subprocess.run(
+                        ["rsync", "-a", "--delete", f"{staged_dir / subtree}/", f"{local_dest}/"],
+                        check=True,
+                    )
+                    print(f"[{rel_version}/{subtree}] published -> {local_dest}/")
+
+    return subtrees_to_publish
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", type=Path, required=True)
-    parser.add_argument("--products", default="", help="Comma-separated product subset (default: all)")
+    parser.add_argument(
+        "--subtrees",
+        default="",
+        help="Optional comma-separated subtree filter (e.g. packages/aarch64_cortex-a53/main)",
+    )
     parser.add_argument("--gpg-home", type=Path, required=True)
     parser.add_argument("--gpg-key-id", default=None)
     parser.add_argument("--indexer", type=Path, default=None, help="Path to opkg-make-index")
@@ -456,33 +388,21 @@ def main() -> int:
 
     manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
     signing_fpr = resolve_p256_signing_key(args.gpg_home, args.gpg_key_id)
+    only = {s.strip() for s in args.subtrees.split(",") if s.strip()} if args.subtrees.strip() else None
 
-    all_products = list(manifest["products"].keys())
-    if args.products.strip():
-        selected = [p.strip() for p in args.products.split(",") if p.strip()]
-        unknown = [p for p in selected if p not in manifest["products"]]
-        if unknown:
-            raise ValueError(f"unknown products: {unknown}")
-    else:
-        selected = all_products
-
-    with tempfile.TemporaryDirectory(prefix="onekvm-feed-publish-") as tmp:
-        work_root = Path(tmp)
-        for product in selected:
-            build_product_feed(
-                manifest=manifest,
-                product=product,
-                work_root=work_root,
-                cache_dir=args.cache_dir,
-                indexer=indexer,
-                gpg_home=args.gpg_home,
-                signing_fpr=signing_fpr,
-                distro_dir=args.distro_dir,
-                local_baseline_root=args.local_baseline_root,
-                local_releases_dir=args.local_releases_dir,
-                dest=args.dest,
-                dry_run=args.dry_run,
-            )
+    publish_manifest(
+        manifest=manifest,
+        only_subtrees=only,
+        cache_dir=args.cache_dir,
+        indexer=indexer,
+        gpg_home=args.gpg_home,
+        signing_fpr=signing_fpr,
+        distro_dir=args.distro_dir,
+        local_baseline_root=args.local_baseline_root,
+        local_releases_dir=args.local_releases_dir,
+        dest=args.dest,
+        dry_run=args.dry_run,
+    )
     return 0
 
 

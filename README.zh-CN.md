@@ -11,8 +11,21 @@ feeds/
 └── 0.y.z/
     └── 0.2.z/
         └── 0.2.0/
-            ├── preview.json   # 发布到 https://pkg.onekvm.org/preview/<product>/0.2.0/
-            └── stable.json    # 发布到 https://pkg.onekvm.org/<product>/0.2.0/
+            ├── preview.json   # 发布到 https://pkg.onekvm.org/preview/0.2.0/{packages,targets}/...
+            └── stable.json    # 发布到 https://pkg.onekvm.org/0.2.0/{packages,targets}/...
+```
+
+线上发布目录结构（通用 CPU 架构独立存放，Pro / Go 等同架构机型共享，不重复存储）：
+
+```text
+https://pkg.onekvm.org/<preview/>0.2.0/
+├── packages/
+│   ├── all/                                 # 架构无关包与扩展（含 onekvm-feed-metadata）
+│   ├── aarch64_cortex-a53/{main,extensions} # NanoKVM Pro 与 NanoKVM Go 共用
+│   ├── riscv64_c906/{main,extensions}       # NanoKVM / Cube
+│   ├── arm_cortex-a7t2hf-neon-vfpv4/{main,extensions} # PicoKVM
+│   └── x86_64_generic-v3/{main,extensions}  # QEMU x86-64
+└── targets/<product>/                       # 机型/内核专属包与硬件扩展
 ```
 
 仓库内**不存放 `.ipk` 二进制**，只记录各扩展的 GitHub Release tag、构建粒度（`arch` / `all` / `machine`）以及每个 `.ipk` 的 SHA-256 校验值。
