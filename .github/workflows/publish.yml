@@ -133,6 +133,20 @@ jobs:
           restore-keys: |
             oe-base-layers-v1-
 
+      - name: Restore per-machine sstate cache
+        id: sstate-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: workspace/onekvm-distro/.oe/sstate-cache
+          key: feed-pkg-sstate-v1-${{ matrix.machine }}-${{ hashFiles('workspace/onekvm-distro/kas/base.yml') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            feed-pkg-sstate-v1-${{ matrix.machine }}-${{ hashFiles('workspace/onekvm-distro/kas/base.yml') }}-
+            feed-pkg-sstate-v1-${{ matrix.machine }}-
+
+      - name: Mark sstate baseline timestamp
+        working-directory: ${{ github.workspace }}
+        run: touch /tmp/sstate-start-marker
+
       - name: Build Linux / OE package sets
         env:
           MACHINE_ID: ${{ matrix.machine }}
@@ -262,6 +276,28 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
+      - name: Check for new sstate cache files
+        id: sstate-ready
+        if: always() && !cancelled() && steps.sstate-cache.outputs.cache-hit != 'true' && steps.sstate-cache.outputs.cache-primary-key != ''
+        working-directory: ${{ github.workspace }}
+        run: |
+          cache=workspace/onekvm-distro/.oe/sstate-cache
+          if [ -d "$cache" ]; then
+            find "$cache" -type f \( -name '*.tmp*' -o -name '*.lock' \) -delete 2>/dev/null || true
+            if [ -f /tmp/sstate-start-marker ] && [ -n "$(find "$cache" -type f -newer /tmp/sstate-start-marker -size +0c -print -quit)" ]; then
+              echo 'ready=true' >> "$GITHUB_OUTPUT"
+            elif [ ! -f /tmp/sstate-start-marker ] && [ -n "$(find "$cache" -type f -size +0c -print -quit)" ]; then
+              echo 'ready=true' >> "$GITHUB_OUTPUT"
+            fi
+          fi
+
+      - name: Save per-machine sstate cache
+        if: always() && !cancelled() && steps.sstate-ready.outputs.ready == 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: workspace/onekvm-distro/.oe/sstate-cache
+          key: ${{ steps.sstate-cache.outputs.cache-primary-key }}
+
   build-git:
     name: Build git extensions (${{ matrix.job_id }})
     needs: [plan]
@@ -320,6 +356,20 @@ jobs:
           key: oe-base-layers-v1-${{ hashFiles('workspace/onekvm-distro/kas/base.yml') }}
           restore-keys: |
             oe-base-layers-v1-
+
+      - name: Restore per-machine sstate cache
+        id: sstate-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: workspace/onekvm-distro/.oe/sstate-cache
+          key: feed-ext-sstate-v1-${{ matrix.machine }}-${{ hashFiles('workspace/onekvm-distro/kas/base.yml') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            feed-ext-sstate-v1-${{ matrix.machine }}-${{ hashFiles('workspace/onekvm-distro/kas/base.yml') }}-
+            feed-ext-sstate-v1-${{ matrix.machine }}-
+
+      - name: Mark sstate baseline timestamp
+        working-directory: ${{ github.workspace }}
+        run: touch /tmp/sstate-start-marker
 
       - name: Check out and pin git extension sources
         id: pin
@@ -473,6 +523,28 @@ jobs:
           path: ${{ github.workspace }}/staged
           if-no-files-found: error
           compression-level: 0
+
+      - name: Check for new sstate cache files
+        id: sstate-ready
+        if: always() && !cancelled() && steps.sstate-cache.outputs.cache-hit != 'true' && steps.sstate-cache.outputs.cache-primary-key != ''
+        working-directory: ${{ github.workspace }}
+        run: |
+          cache=workspace/onekvm-distro/.oe/sstate-cache
+          if [ -d "$cache" ]; then
+            find "$cache" -type f \( -name '*.tmp*' -o -name '*.lock' \) -delete 2>/dev/null || true
+            if [ -f /tmp/sstate-start-marker ] && [ -n "$(find "$cache" -type f -newer /tmp/sstate-start-marker -size +0c -print -quit)" ]; then
+              echo 'ready=true' >> "$GITHUB_OUTPUT"
+            elif [ ! -f /tmp/sstate-start-marker ] && [ -n "$(find "$cache" -type f -size +0c -print -quit)" ]; then
+              echo 'ready=true' >> "$GITHUB_OUTPUT"
+            fi
+          fi
+
+      - name: Save per-machine sstate cache
+        if: always() && !cancelled() && steps.sstate-ready.outputs.ready == 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: workspace/onekvm-distro/.oe/sstate-cache
+          key: ${{ steps.sstate-cache.outputs.cache-primary-key }}
 
   publish:
     name: Sign and publish feeds to pkg.onekvm.org
