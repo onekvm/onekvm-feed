@@ -216,8 +216,8 @@ jobs:
 
       - name: Configure signing key and pkg-sync SSH
         env:
-          SIGNING_PRIVATE_KEY: ${{ secrets.ONEKVM_FEED_SIGNING_PRIVATE_KEY }}
-          SIGNING_PASSPHRASE: ${{ secrets.ONEKVM_FEED_SIGNING_PASSPHRASE }}
+          SIGNING_PRIVATE_KEY: ${{ secrets.ONEKVM_FEED_SIGNING_PRIVATE_KEY || secrets.ONEKVM_SIGNING_PRIVATE_KEY }}
+          SIGNING_PASSPHRASE: ${{ secrets.ONEKVM_FEED_SIGNING_PASSPHRASE || secrets.ONEKVM_SIGNING_PASSPHRASE }}
           PKG_SYNC_SSH_KEY: ${{ secrets.ONEKVM_PKG_SYNC_SSH_KEY }}
           PKG_SYNC_HOST: ${{ secrets.ONEKVM_PKG_SYNC_HOST }}
           PKG_SYNC_PORT: ${{ secrets.ONEKVM_PKG_SYNC_PORT }}
