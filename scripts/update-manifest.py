@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Add, update, or promote an extension entry in feeds/<x>/<y>/<z>/{preview,stable}.json."""
+"""Add, update, or promote an extension entry in feeds/<x>.y.z/<x>.<y>.z/<x>.<y>.<z>/{preview,stable}.json."""
 
 from __future__ import annotations
 
@@ -16,7 +16,8 @@ def manifest_path(feeds_dir: Path, system_version: str, channel: str) -> Path:
         raise ValueError(f"system_version must be x.y.z, got {system_version!r}")
     if channel not in ("preview", "stable"):
         raise ValueError(f"channel must be preview or stable, got {channel!r}")
-    return feeds_dir / parts[0] / parts[1] / parts[2] / f"{channel}.json"
+    x, y, z = parts
+    return feeds_dir / f"{x}.y.z" / f"{x}.{y}.z" / f"{x}.{y}.{z}" / f"{channel}.json"
 
 
 def load_release_manifest(from_file: Path | None, repo: str | None, tag: str | None) -> dict:

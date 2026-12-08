@@ -4,15 +4,15 @@ English | [简体中文](README.zh-CN.md)
 
 Declarative GitOps package feed publisher for `https://pkg.onekvm.org`.
 
-## Layout (`x/y/z`)
+## Layout (`x.y.z`)
 
-Feed manifests are organized by system version `x/y/z` and release channel:
+Feed manifests are organized by system version hierarchy (`<x>.y.z/<x>.<y>.z/<x>.<y>.<z>`) and release channel:
 
 ```text
 feeds/
-└── 0/
-    └── 2/
-        └── 0/
+└── 0.y.z/
+    └── 0.2.z/
+        └── 0.2.0/
             ├── preview.json   # publishes to https://pkg.onekvm.org/preview/<product>/0.2.0/
             └── stable.json    # publishes to https://pkg.onekvm.org/<product>/0.2.0/
 ```

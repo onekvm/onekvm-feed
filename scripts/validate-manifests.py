@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate all feeds/<x>/<y>/<z>/{preview,stable}.json manifests."""
+"""Validate all feeds/<x>.y.z/<x>.<y>.z/<x>.<y>.<z>/{preview,stable}.json manifests."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from pathlib import Path
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 IPK_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9+._-]*\.ipk$")
-SEMVER_DIR_RE = re.compile(r"^[0-9]+$")
+VER_LEAF_RE = re.compile(r"^([0-9]+)\.([0-9]+)\.([0-9]+)$")
 
 
 def validate_manifest_file(path: Path, feeds_root: Path) -> list[str]:
@@ -23,11 +23,26 @@ def validate_manifest_file(path: Path, feeds_root: Path) -> list[str]:
         return [f"{path}: must be located under {feeds_root}"]
 
     parts = rel.parts
-    if len(parts) != 4 or not all(SEMVER_DIR_RE.fullmatch(p) for p in parts[:3]):
-        errors.append(f"{rel}: path must follow feeds/<x>/<y>/<z>/<channel>.json")
+    if len(parts) != 4:
+        errors.append(
+            f"{rel}: path must follow feeds/<x>.y.z/<x>.<y>.z/<x>.<y>.<z>/<channel>.json"
+        )
         return errors
 
-    expected_ver = f"{parts[0]}.{parts[1]}.{parts[2]}"
+    m = VER_LEAF_RE.fullmatch(parts[2])
+    if not m:
+        errors.append(
+            f"{rel}: version directory {parts[2]!r} must match <x>.<y>.<z>"
+        )
+        return errors
+    x, y, z = m.groups()
+    if parts[0] != f"{x}.y.z" or parts[1] != f"{x}.{y}.z":
+        errors.append(
+            f"{rel}: parent directories must be {x}.y.z/{x}.{y}.z/{x}.{y}.{z}"
+        )
+        return errors
+
+    expected_ver = f"{x}.{y}.{z}"
     expected_channel = path.stem
     if expected_channel not in ("preview", "stable") or path.suffix != ".json":
         errors.append(f"{rel}: filename must be preview.json or stable.json")

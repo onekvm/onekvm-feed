@@ -4,13 +4,13 @@
 
 面向 `https://pkg.onekvm.org` 的声明式 GitOps 软件包源统一发布仓库。
 
-## 目录结构（按 `x/y/z` 层级存放）
+## 目录结构（按 `<x>.y.z/<x>.<y>.z/<x>.<y>.<z>` 层级存放）
 
 ```text
 feeds/
-└── 0/
-    └── 2/
-        └── 0/
+└── 0.y.z/
+    └── 0.2.z/
+        └── 0.2.0/
             ├── preview.json   # 发布到 https://pkg.onekvm.org/preview/<product>/0.2.0/
             └── stable.json    # 发布到 https://pkg.onekvm.org/<product>/0.2.0/
 ```

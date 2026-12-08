@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage, verify, sign (ECDSA P-256), and publish OneKVM feeds from feeds/<x>/<y>/<z>/<channel>.json."""
+"""Stage, verify, sign (ECDSA P-256), and publish OneKVM feeds from feeds/<x>.y.z/<x>.<y>.z/<x>.<y>.<z>/<channel>.json."""
 
 from __future__ import annotations
 

@@ -65,7 +65,7 @@ jobs:
           event = os.environ["EVENT_NAME"]
           if event == "workflow_dispatch":
               x, y, z = os.environ["INPUT_VERSION"].split(".")
-              manifests = [f"feeds/{x}/{y}/{z}/{os.environ['INPUT_CHANNEL']}.json"]
+              manifests = [f"feeds/{x}.y.z/{x}.{y}.z/{x}.{y}.{z}/{os.environ['INPUT_CHANNEL']}.json"]
           else:
               has_parent = subprocess.run(
                   ["git", "rev-parse", "--verify", "--quiet", "HEAD~1"],

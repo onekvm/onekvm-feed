@@ -64,11 +64,11 @@ class ManifestValidationAndUpdateTests(unittest.TestCase):
     def test_update_and_promote_manifest(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            feeds = root / "feeds/0/2/0"
+            feeds = root / "feeds/0.y.z/0.2.z/0.2.0"
             feeds.mkdir(parents=True)
             for ch in ("preview", "stable"):
                 (feeds / f"{ch}.json").write_text(
-                    (ROOT / f"feeds/0/2/0/{ch}.json").read_text(encoding="utf-8"),
+                    (ROOT / f"feeds/0.y.z/0.2.z/0.2.0/{ch}.json").read_text(encoding="utf-8"),
                     encoding="utf-8",
                 )
             rel_manifest = root / "release-manifest.json"
@@ -184,7 +184,7 @@ class PublishFeedEndToEndTests(unittest.TestCase):
                 ts_ext = make_ipk(ts_dir, "onekvm-extension-tailscale", "1.106.4-r12", "aarch64_cortex-a53")
                 ts_bin = make_ipk(ts_dir, "tailscale", "1.106.4-r0.onekvm1", "aarch64_cortex-a53")
 
-                manifest = json.loads((ROOT / "feeds/0/2/0/preview.json").read_text())
+                manifest = json.loads((ROOT / "feeds/0.y.z/0.2.z/0.2.0/preview.json").read_text())
                 manifest["extensions"]["tailscale"] = {
                     "repository": "onekvm/onekvm-extension-tailscale",
                     "tag": "v1.106.4",
