@@ -32,6 +32,17 @@ https://pkg.onekvm.org/<preview/>0.2.0/
 
 ## 统一发布流程
 
+对 `https://pkg.onekvm.org` 的所有写入均**唯一**经由 `onekvm-feed` 完成，共享同一个全局串行队列（`concurrency: pkg-feed-publish`）和 `feed-publish` Environment 密钥：
+
+### A. 基础源（内核模块、`kernel-devsrc` 内核头、`linux-libc-headers` 及可选基础包）
+
+在 GitHub Actions 运行 **Build and Publish Base Feed (Kernel Modules & Headers)**（[publish-base.yml](.github/workflows/publish-base.yml)）：
+- 自动读取 `feeds/<x>.y.z/<x>.<y>.z/<x>.<y>.<z>/<channel>.json` 中锁定的 `distro_repo` / `distro_ref`；
+- 利用共享 sstate 镜像 5 机型并行构建内核模块、`kernel-devsrc`、`linux-libc-headers`、`onekvm-feed-metadata`（可选勾选 `include_feed_tools` 一并编 `packagegroup-onekvm-feed-tools`）；
+- 汇总后用 `OneKVM Release Feed` P-256 签名并发布到 `packages/all`、`packages/<arch>/main` 与 `targets/<product>`。
+
+### B. 独立扩展发布
+
 1. 扩展仓库打 `v*` tag，通过 `onekvm-actions` 的 `publish-extension-release.yml` 自动汇总各架构 `.ipk` / `.ipks` 与 `release-manifest.json` 并发布 GitHub Release。
 2. 更新对应版本与通道的清单：
    ```sh

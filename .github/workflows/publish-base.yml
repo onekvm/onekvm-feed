@@ -1,0 +1,354 @@
+name: Build and Publish Base Feed (Kernel Modules & Headers)
+
+on:
+  workflow_dispatch:
+    inputs:
+      system_version:
+        description: "Target system version x.y.z (e.g. 0.2.0)"
+        type: string
+        default: "0.2.0"
+      channel:
+        description: "Release channel to publish"
+        type: choice
+        options:
+          - preview
+          - stable
+        default: "preview"
+      machines:
+        description: "Optional JSON array of machines (empty = all targets in manifest)"
+        type: string
+        default: ""
+      include_feed_tools:
+        description: "Also build packagegroup-onekvm-feed-tools optional runtime packages"
+        type: boolean
+        default: false
+      dry_run:
+        description: "Build, index, and sign without rsyncing to pkg.onekvm.org"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# Shared single-writer queue with publish.yml so base and extension publishes never race.
+concurrency:
+  group: pkg-feed-publish
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: Resolve distro pin (${{ inputs.system_version }} · ${{ inputs.channel }})
+    runs-on: ubuntu-24.04
+    outputs:
+      distro_repo: ${{ steps.resolve.outputs.distro_repo }}
+      distro_ref: ${{ steps.resolve.outputs.distro_ref }}
+      machines: ${{ steps.resolve.outputs.machines }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Validate manifests
+        run: python3 scripts/validate-manifests.py
+
+      - name: Resolve manifest settings
+        id: resolve
+        env:
+          SYS_VER: ${{ inputs.system_version }}
+          CHANNEL: ${{ inputs.channel }}
+          MACHINES_OVERRIDE: ${{ inputs.machines }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+
+          x, y, z = os.environ["SYS_VER"].split(".")
+          mf_path = Path(f"feeds/{x}.y.z/{x}.{y}.z/{x}.{y}.{z}/{os.environ['CHANNEL']}.json")
+          data = json.loads(mf_path.read_text())
+
+          override = os.environ.get("MACHINES_OVERRIDE", "").strip()
+          if override:
+              machines = json.loads(override)
+          else:
+              machines = list(data["targets"].values())
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+              fh.write(f"distro_repo={data['distro_repo']}\n")
+              fh.write(f"distro_ref={data['distro_ref']}\n")
+              fh.write(f"machines={json.dumps(machines)}\n")
+          PY
+
+  build:
+    name: Build (${{ matrix.machine }} · ${{ inputs.channel }})
+    needs: [plan]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: ${{ fromJson(needs.plan.outputs.machines) }}
+    defaults:
+      run:
+        working-directory: workspace/onekvm-distro
+    env:
+      GIT_TERMINAL_PROMPT: "0"
+      ONEKVM_DISABLE_PRIVATE_LAYER: "1"
+      ONEKVM_DISABLE_DEV_REPOS: "1"
+      ONEKVM_SEED_GIT_MIRRORS: "0"
+      ONEKVM_SSTATE_DAYS: "7"
+      ONEKVM_SSTATE_MIRRORS: "https://ca-2.servarica.sstate.onekvm.org/0.2.0-preview/PATH;downloadfilename=PATH"
+      ONEKVM_BB_HASHSERVE_UPSTREAM: "wss://ca-2.servarica.sstate.onekvm.org/_hashserv"
+
+    steps:
+      - name: Free disk space for OpenEmbedded
+        working-directory: ${{ github.workspace }}
+        run: |
+          sudo rm -rf -- /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          df -h "$PWD"
+          docker info >/dev/null
+
+      - name: Check out onekvm-distro
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ needs.plan.outputs.distro_repo }}
+          ref: ${{ needs.plan.outputs.distro_ref }}
+          path: workspace/onekvm-distro
+          persist-credentials: false
+
+      - name: Cache base OE layer repositories
+        uses: actions/cache@v6
+        with:
+          path: |
+            workspace/onekvm-distro/.oe/bitbake
+            workspace/onekvm-distro/.oe/openembedded-core
+            workspace/onekvm-distro/.oe/meta-openembedded
+            workspace/onekvm-distro/.oe/meta-rauc
+          key: oe-base-layers-v1-${{ hashFiles('workspace/onekvm-distro/kas/base.yml') }}
+          restore-keys: |
+            oe-base-layers-v1-
+
+      - name: Build kernel modules, kernel-devsrc, and headers
+        env:
+          MACHINE_ID: ${{ matrix.machine }}
+          CHANNEL: ${{ inputs.channel }}
+          INCLUDE_TOOLS: ${{ inputs.include_feed_tools }}
+        run: |
+          set -euo pipefail
+          make CONF= ONEKVM_MACHINE="$MACHINE_ID" ONEKVM_RELEASE_CHANNEL="$CHANNEL" build kernel
+          make CONF= ONEKVM_MACHINE="$MACHINE_ID" ONEKVM_RELEASE_CHANNEL="$CHANNEL" \
+            build package kernel-devsrc linux-libc-headers onekvm-feed-metadata
+          if [ "$INCLUDE_TOOLS" = "true" ]; then
+            make CONF= ONEKVM_MACHINE="$MACHINE_ID" ONEKVM_RELEASE_CHANNEL="$CHANNEL" feed build
+          fi
+
+      - name: Collect machine feed IPKs
+        env:
+          MACHINE_ID: ${{ matrix.machine }}
+        run: |
+          set -euo pipefail
+          case "$MACHINE_ID" in
+            onekvm-nanokvm) bdir=.oe/build; arch=riscv64_c906 ;;
+            onekvm-nanokvm-pro) bdir=.oe/build-nanokvm-pro; arch=aarch64_cortex-a53 ;;
+            onekvm-nanokvm-go) bdir=.oe/build-nanokvm-go; arch=aarch64_cortex-a53 ;;
+            onekvm-picokvm) bdir=.oe/build-picokvm; arch=arm_cortex-a7t2hf-neon-vfpv4 ;;
+            onekvm-qemux86-64) bdir=.oe/build-qemux86-64; arch=x86_64_generic-v3 ;;
+            *) echo "unsupported machine: $MACHINE_ID" >&2; exit 2 ;;
+          esac
+          march=$(printf '%s' "$MACHINE_ID" | tr '-' '_')
+          out="$PWD/collected-ipks"
+          rm -rf "$out"
+          for sub in all "$arch" "$march"; do
+            src="$bdir/tmp/deploy/ipk/$sub"
+            [ -d "$src" ] || continue
+            mkdir -p "$out/$sub"
+            for ipk in "$src"/*.ipk; do
+              [ -f "$ipk" ] || continue
+              base=$(basename "$ipk")
+              case "$base" in
+                *-dbg_*.ipk|*-src_*.ipk|*-doc_*.ipk|*-ptest_*.ipk) continue ;;
+              esac
+              cp -- "$ipk" "$out/$sub/$base"
+            done
+          done
+          find "$out" -name '*.ipk' | wc -l
+
+      - name: Upload collected IPKs
+        uses: actions/upload-artifact@v7
+        with:
+          name: base-feed-ipks-${{ matrix.machine }}
+          path: workspace/onekvm-distro/collected-ipks
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    name: Sign and publish to pkg.onekvm.org (${{ inputs.system_version }} · ${{ inputs.channel }})
+    needs: [plan, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    environment: feed-publish
+    steps:
+      - name: Check out onekvm-distro helpers
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ needs.plan.outputs.distro_repo }}
+          ref: ${{ needs.plan.outputs.distro_ref }}
+          path: onekvm-distro
+          sparse-checkout: |
+            meta-onekvm/conf/distro/onekvm.conf
+            scripts/check-feed-transition.py
+            scripts/enrich-extension-icons.py
+            scripts/feed_policy.py
+            scripts/publish-feed.sh
+          persist-credentials: false
+
+      - name: Download built IPK artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: base-feed-ipks-*
+          path: artifacts
+
+      - name: Install opkg-utils and tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y gnupg rsync curl python3 git
+          git clone --depth 1 --branch 0.7.0 https://git.yoctoproject.org/opkg-utils /tmp/opkg-utils
+
+      - name: Configure signing key and pkg-sync SSH
+        env:
+          SIGNING_PRIVATE_KEY: ${{ secrets.ONEKVM_FEED_SIGNING_PRIVATE_KEY }}
+          SIGNING_PASSPHRASE: ${{ secrets.ONEKVM_FEED_SIGNING_PASSPHRASE }}
+          PKG_SYNC_SSH_KEY: ${{ secrets.ONEKVM_PKG_SYNC_SSH_KEY }}
+          PKG_SYNC_HOST: ${{ secrets.ONEKVM_PKG_SYNC_HOST }}
+          PKG_SYNC_PORT: ${{ secrets.ONEKVM_PKG_SYNC_PORT }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p /tmp/feed-gpg ~/.ssh
+          chmod 700 /tmp/feed-gpg ~/.ssh
+          if [ -z "$SIGNING_PRIVATE_KEY" ]; then
+            echo "error: missing secret ONEKVM_FEED_SIGNING_PRIVATE_KEY" >&2
+            exit 1
+          fi
+          printf '%s\n' "$SIGNING_PRIVATE_KEY" | \
+            gpg --batch --homedir /tmp/feed-gpg --pinentry-mode loopback \
+              --passphrase "${SIGNING_PASSPHRASE}" --import
+          if [ "$DRY_RUN" != "true" ]; then
+            if [ -z "$PKG_SYNC_SSH_KEY" ] || [ -z "$PKG_SYNC_HOST" ]; then
+              echo "error: missing ONEKVM_PKG_SYNC_SSH_KEY or ONEKVM_PKG_SYNC_HOST" >&2
+              exit 1
+            fi
+            port="${PKG_SYNC_PORT:-9999}"
+            printf '%s\n' "$PKG_SYNC_SSH_KEY" > ~/.ssh/id_pkg_sync
+            chmod 600 ~/.ssh/id_pkg_sync
+            cat > ~/.ssh/config <<EOF
+          Host pkg.onekvm.org
+              HostName ${PKG_SYNC_HOST}
+              Port ${port}
+              User pkg-sync
+              IdentityFile ~/.ssh/id_pkg_sync
+              IdentitiesOnly yes
+              StrictHostKeyChecking accept-new
+          EOF
+            chmod 600 ~/.ssh/config
+          fi
+
+      - name: Stage, sign, and publish feeds
+        env:
+          MACHINES_JSON: ${{ needs.plan.outputs.machines }}
+          SYS_VER: ${{ inputs.system_version }}
+          CHANNEL: ${{ inputs.channel }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          export PATH="/tmp/opkg-utils:$PATH"
+          action="publish"
+          if [ "$DRY_RUN" = "true" ]; then
+            action="stage"
+          fi
+          python3 - "$action" <<'PY'
+          import hashlib, json, os, shutil, subprocess, sys, urllib.error, urllib.request
+          from pathlib import Path
+
+          action = sys.argv[1]
+          machines = json.loads(os.environ["MACHINES_JSON"])
+          channel = os.environ["CHANNEL"]
+          version = os.environ["SYS_VER"]
+          prefix = "preview/" if channel == "preview" else ""
+          base_url = f"https://pkg.onekvm.org/{prefix}{version}"
+          feed_root = Path("onekvm-distro/.oe/feeds") / channel / version
+
+          ARCH_BY_MACHINE = {
+              "onekvm-nanokvm": ("nanokvm", "riscv64_c906"),
+              "onekvm-nanokvm-pro": ("nanokvm-pro", "aarch64_cortex-a53"),
+              "onekvm-nanokvm-go": ("nanokvm-go", "aarch64_cortex-a53"),
+              "onekvm-picokvm": ("picokvm", "arm_cortex-a7t2hf-neon-vfpv4"),
+              "onekvm-qemux86-64": ("qemux86-64", "x86_64_generic-v3"),
+          }
+
+          # Hydrate existing live IPKs from HTTPS so re-running base publish never
+          # drops previously published extensions or companion packages.
+          hydrated = set()
+          for machine in machines:
+              prod, arch = ARCH_BY_MACHINE[machine]
+              for sub in ("packages/all", f"packages/{arch}/main", f"packages/{arch}/extensions", f"targets/{prod}"):
+                  if sub in hydrated:
+                      continue
+                  hydrated.add(sub)
+                  url = f"{base_url}/{sub}/Packages"
+                  try:
+                      with urllib.request.urlopen(url, timeout=30) as resp:
+                          text = resp.read().decode("utf-8")
+                  except urllib.error.HTTPError as err:
+                      if err.code == 404:
+                          continue
+                      raise
+                  sub_dir = feed_root / sub
+                  sub_dir.mkdir(parents=True, exist_ok=True)
+                  (sub_dir / "Packages").write_text(text, encoding="utf-8")
+                  for stanza in text.split("\n\n"):
+                      fields = {}
+                      for line in stanza.splitlines():
+                          if line and not line[0].isspace() and ": " in line:
+                              k, v = line.split(": ", 1)
+                              fields[k] = v.strip()
+                      fname = Path(fields.get("Filename", "")).name
+                      if not fname:
+                          continue
+                      dst = sub_dir / fname
+                      if dst.is_file():
+                          continue
+                      with urllib.request.urlopen(f"{base_url}/{sub}/{fname}", timeout=60) as r, dst.open("wb") as out:
+                          shutil.copyfileobj(r, out)
+                      expected = fields.get("SHA256sum")
+                      if expected:
+                          actual = hashlib.sha256(dst.read_bytes()).hexdigest()
+                          if actual != expected:
+                              raise RuntimeError(f"SHA256 mismatch hydrating {sub}/{fname}")
+
+          for machine in machines:
+              env = os.environ.copy()
+              env.update({
+                  "ONEKVM_MACHINE": machine,
+                  "ONEKVM_RELEASE_CHANNEL": channel,
+                  "FEED_VERSION": version,
+                  "DEPLOY_DIR_IPK": os.path.abspath(f"artifacts/base-feed-ipks-{machine}"),
+                  "GPG_HOME": "/tmp/feed-gpg",
+                  "FEED_BASE_URL": "https://pkg.onekvm.org",
+                  "FEED_DEST": "pkg-sync@pkg.onekvm.org:/",
+                  "FEED_INCLUDE_EXTENSIONS": "0",
+              })
+              print(f"=== {action}: {machine} ({channel} {version}) ===")
+              subprocess.run(
+                  ["onekvm-distro/scripts/publish-feed.sh", action],
+                  env=env,
+                  check=True,
+              )
+          PY
+
+      - name: Clean up temporary keys
+        if: always()
+        run: |
+          gpgconf --homedir /tmp/feed-gpg --kill all || true
+          rm -rf /tmp/feed-gpg ~/.ssh/id_pkg_sync

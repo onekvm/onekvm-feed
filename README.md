@@ -34,6 +34,17 @@ No `.ipk` binaries are stored in Git. Each manifest records the exact extension 
 
 ## Publishing workflow
 
+All writes to `https://pkg.onekvm.org` go exclusively through `onekvm-feed` under the shared `pkg-feed-publish` concurrency queue and `feed-publish` environment:
+
+### A. Base feed (kernel modules, `kernel-devsrc`, headers, and optional distro tools)
+
+Run **Actions → Build and Publish Base Feed (Kernel Modules & Headers)** (`publish-base.yml`):
+- Reads `distro_repo` and `distro_ref` from `feeds/<x>.y.z/<x>.<y>.z/<x>.<y>.<z>/<channel>.json`.
+- Builds kernel modules, `kernel-devsrc`, `linux-libc-headers`, and `onekvm-feed-metadata` across all target machines in parallel using the shared sstate mirror.
+- Signs and publishes `packages/all`, `packages/<arch>/main`, and `targets/<product>` to `pkg.onekvm.org`.
+
+### B. Independent extensions
+
 1. Extension repositories tag `v*` and publish 4-architecture `.ipk` / `.ipks` assets plus `release-manifest.json` via `onekvm-actions`'s `publish-extension-release.yml`.
 2. Update the target manifest:
    ```sh

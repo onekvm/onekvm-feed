@@ -4,7 +4,7 @@
   "channel": "preview",
   "origin": "https://pkg.onekvm.org",
   "distro_repo": "onekvm/onekvm-distro",
-  "distro_ref": "f0757e222d87683d04a1371b022521c26a0eeee2",
+  "distro_ref": "ed431945a6d5bbd225f93c3f7aad040767a36ada",
   "arches": [
     "riscv64_c906",
     "aarch64_cortex-a53",
