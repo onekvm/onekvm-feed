@@ -4,7 +4,7 @@
   "channel": "stable",
   "origin": "https://pkg.onekvm.org",
   "distro_repo": "onekvm/onekvm-distro",
-  "distro_ref": "ed431945a6d5bbd225f93c3f7aad040767a36ada",
+  "distro_ref": "810d7d40d1d540da0d01aa7803075b2e9efb4c42",
   "arches": {
     "riscv64_c906": "onekvm-nanokvm",
     "aarch64_cortex-a53": "onekvm-nanokvm-pro",
