@@ -19,6 +19,6 @@
     "picokvm": "onekvm-picokvm",
     "qemux86-64": "onekvm-qemux86-64"
   },
-  "sstate_mirrors": "https://ca-2.servarica.sstate.onekvm.org/0.2.0-preview/PATH;downloadfilename=PATH",
+  "sstate_mirrors": "https://ca-2.servarica.sstate.onekvm.org/0.2.0-preview",
   "hashserve_upstream": "wss://ca-2.servarica.sstate.onekvm.org/_hashserv"
 }

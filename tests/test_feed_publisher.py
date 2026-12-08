@@ -95,7 +95,7 @@ def write_sample_feeds(feeds_dir: Path) -> tuple[Path, Path]:
             "picokvm": "onekvm-picokvm",
             "qemux86-64": "onekvm-qemux86-64",
         },
-        "sstate_mirrors": "https://ca-2.servarica.sstate.onekvm.org/0.2.0-preview/PATH;downloadfilename=PATH",
+        "sstate_mirrors": "https://ca-2.servarica.sstate.onekvm.org/0.2.0-preview",
         "hashserve_upstream": "wss://ca-2.servarica.sstate.onekvm.org/_hashserv",
     }
     prev = feeds_dir / "0.y.z/0.2.z/0.2.0/preview"
