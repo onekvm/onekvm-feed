@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Plan feed publish channels and grouped-by-machine git extension build jobs."""
+"""Plan feed publish channels and grouped-by-machine build jobs for Linux packages and git extensions."""
 
 from __future__ import annotations
 
@@ -24,6 +24,25 @@ def resolve_product_and_machine(targets: dict[str, str], key: str) -> tuple[str,
     raise ValueError(f"unknown target {key!r}")
 
 
+def resolve_arch_for_machine(feed: dict, machine: str) -> str:
+    arches: dict[str, str] = feed["arches"]
+    # Direct match on representative machine first
+    for arch, rep_machine in arches.items():
+        if rep_machine == machine:
+            return arch
+    # Fallback for sibling machines sharing an arch (e.g. onekvm-nanokvm-go -> aarch64_cortex-a53)
+    FALLBACK_ARCH = {
+        "onekvm-nanokvm": "riscv64_c906",
+        "onekvm-nanokvm-pro": "aarch64_cortex-a53",
+        "onekvm-nanokvm-go": "aarch64_cortex-a53",
+        "onekvm-picokvm": "arm_cortex-a7t2hf-neon-vfpv4",
+        "onekvm-qemux86-64": "x86_64_generic-v3",
+    }
+    if machine in FALLBACK_ARCH:
+        return FALLBACK_ARCH[machine]
+    raise ValueError(f"cannot determine CPU arch for machine {machine!r}")
+
+
 def discover_changed_paths(repo_root: Path, feeds_rel: str = "feeds") -> list[str]:
     has_parent = (
         subprocess.run(
@@ -44,10 +63,24 @@ def discover_changed_paths(repo_root: Path, feeds_rel: str = "feeds") -> list[st
     feeds_path = repo_root / feeds_rel
     if not feeds_path.is_dir():
         return []
-    return [
-        str(p.relative_to(repo_root).as_posix())
-        for p in sorted(feeds_path.rglob("extensions/*.json"))
-    ]
+    found: list[str] = []
+    for sub in ("packages", "extensions"):
+        for p in sorted(feeds_path.rglob(f"{sub}/*.json")):
+            found.append(str(p.relative_to(repo_root).as_posix()))
+    return found
+
+
+def _parse_filter(raw: str, available: set[str], kind: str, directory: Path) -> set[str]:
+    token = raw.strip()
+    if not token:
+        return set()
+    if token.upper() == "ALL":
+        return set(available)
+    wanted = {item.strip() for item in token.split(",") if item.strip()}
+    missing = sorted(wanted - available)
+    if missing:
+        raise FileNotFoundError(f"{kind}(s) not found under {directory}: {', '.join(missing)}")
+    return wanted
 
 
 def build_plan(
@@ -57,11 +90,12 @@ def build_plan(
     event: str,
     system_version: str = "",
     channel: str = "",
+    packages_filter: str = "",
     extensions_filter: str = "",
     changed_paths: list[str] | None = None,
 ) -> dict:
-    feeds_root = repo_root / feeds_rel
-    selected_by_channel: dict[str, set[str]] = {}
+    selected_pkgs_by_channel: dict[str, set[str]] = {}
+    selected_exts_by_channel: dict[str, set[str]] = {}
 
     if event == "workflow_dispatch":
         parts = system_version.strip().split(".")
@@ -74,37 +108,51 @@ def build_plan(
         chan_dir = repo_root / chan_rel
         if not (chan_dir / "feed.json").is_file():
             raise FileNotFoundError(f"feed.json not found under {chan_dir}")
+
+        pkg_dir = chan_dir / "packages"
         ext_dir = chan_dir / "extensions"
-        available = {p.stem for p in ext_dir.glob("*.json")} if ext_dir.is_dir() else set()
-        if extensions_filter.strip():
-            wanted = {e.strip() for e in extensions_filter.split(",") if e.strip()}
-            missing = sorted(wanted - available)
-            if missing:
-                raise FileNotFoundError(f"extension(s) not found under {ext_dir}: {', '.join(missing)}")
-            selected_by_channel[chan_rel] = wanted
-        elif available:
-            selected_by_channel[chan_rel] = available
+        avail_pkgs = {p.stem for p in pkg_dir.glob("*.json")} if pkg_dir.is_dir() else set()
+        avail_exts = {p.stem for p in ext_dir.glob("*.json")} if ext_dir.is_dir() else set()
+
+        if not packages_filter.strip() and not extensions_filter.strip():
+            # Default dispatch with both filters empty: publish all extensions + all packages
+            if avail_pkgs:
+                selected_pkgs_by_channel[chan_rel] = avail_pkgs
+            if avail_exts:
+                selected_exts_by_channel[chan_rel] = avail_exts
+        else:
+            pkgs = _parse_filter(packages_filter, avail_pkgs, "package set", pkg_dir)
+            exts = _parse_filter(extensions_filter, avail_exts, "extension", ext_dir)
+            if pkgs:
+                selected_pkgs_by_channel[chan_rel] = pkgs
+            if exts:
+                selected_exts_by_channel[chan_rel] = exts
     else:
         paths = changed_paths if changed_paths is not None else discover_changed_paths(repo_root, feeds_rel)
         for rel in paths:
             p = repo_root / rel
             if not p.is_file() or p.suffix != ".json":
                 continue
-            if p.parent.name != "extensions":
+            if p.parent.name not in ("packages", "extensions"):
                 continue
             chan_dir = p.parent.parent
             if not (chan_dir / "feed.json").is_file():
                 continue
             chan_rel = chan_dir.relative_to(repo_root).as_posix()
-            selected_by_channel.setdefault(chan_rel, set()).add(p.stem)
+            if p.parent.name == "packages":
+                selected_pkgs_by_channel.setdefault(chan_rel, set()).add(p.stem)
+            else:
+                selected_exts_by_channel.setdefault(chan_rel, set()).add(p.stem)
 
+    all_channels = sorted(set(selected_pkgs_by_channel.keys()) | set(selected_exts_by_channel.keys()))
     channels: list[dict] = []
-    # Group source=git builds by (channel_dir, machine) so N arch-scoped extensions run on <= 4 runners.
+    pkg_jobs_by_key: dict[tuple[str, str], dict] = {}
     git_jobs_by_key: dict[tuple[str, str], dict] = {}
 
-    for chan_rel in sorted(selected_by_channel.keys()):
-        ext_ids = sorted(selected_by_channel[chan_rel])
-        if not ext_ids:
+    for chan_rel in all_channels:
+        pkg_ids = sorted(selected_pkgs_by_channel.get(chan_rel, set()))
+        ext_ids = sorted(selected_exts_by_channel.get(chan_rel, set()))
+        if not pkg_ids and not ext_ids:
             continue
         chan_dir = repo_root / chan_rel
         feed = json.loads((chan_dir / "feed.json").read_text(encoding="utf-8"))
@@ -120,6 +168,7 @@ def build_plan(
                 "channel": chan_name,
                 "distro_repo": feed["distro_repo"],
                 "distro_ref": feed["distro_ref"],
+                "packages": pkg_ids,
                 "extensions": ext_ids,
             }
         )
@@ -128,6 +177,57 @@ def build_plan(
         all_machine: str = feed.get("all_arch_machine", "onekvm-qemux86-64")
         targets: dict[str, str] = feed["targets"]
 
+        # 1) Plan Linux/OE package builds grouped by (channel_dir, machine)
+        for pkg_id in pkg_ids:
+            pkg = json.loads((chan_dir / "packages" / f"{pkg_id}.json").read_text(encoding="utf-8"))
+            scope = pkg["scope"]
+            build_kernel = bool(pkg.get("build_kernel", False))
+            include_deps = bool(pkg.get("include_runtime_deps", True))
+            recipes = list(pkg.get("recipes") or [])
+
+            if scope == "arch":
+                chosen_arches = pkg.get("arches") or list(arches.keys())
+                pairs = [(a, arches[a], a) for a in chosen_arches]
+            elif scope == "all":
+                pairs = [("all", all_machine, resolve_arch_for_machine(feed, all_machine))]
+            elif scope == "machine":
+                chosen_targets = pkg.get("targets") or list(targets.keys())
+                pairs = []
+                for t in chosen_targets:
+                    prod, machine = resolve_product_and_machine(targets, t)
+                    pairs.append((prod, machine, resolve_arch_for_machine(feed, machine)))
+            else:
+                raise ValueError(f"unsupported scope {scope!r} for package set {pkg_id}")
+
+            for target_id, machine, arch in pairs:
+                key = (chan_rel, machine)
+                if key not in pkg_jobs_by_key:
+                    pkg_jobs_by_key[key] = {
+                        "job_id": f"{slug}-{machine}",
+                        "channel_dir": chan_rel,
+                        "channel_slug": slug,
+                        "system_version": sys_ver,
+                        "channel": chan_name,
+                        "distro_repo": feed["distro_repo"],
+                        "distro_ref": feed["distro_ref"],
+                        "sstate_mirrors": feed.get("sstate_mirrors", ""),
+                        "hashserve_upstream": feed.get("hashserve_upstream", ""),
+                        "machine": machine,
+                        "arch": arch,
+                        "package_sets": [],
+                    }
+                pkg_jobs_by_key[key]["package_sets"].append(
+                    {
+                        "pkg_id": pkg_id,
+                        "scope": scope,
+                        "target_id": target_id,
+                        "build_kernel": build_kernel,
+                        "include_runtime_deps": include_deps,
+                        "recipes": recipes,
+                    }
+                )
+
+        # 2) Plan source=git extension builds grouped by (channel_dir, machine)
         for ext_id in ext_ids:
             ext = json.loads((chan_dir / "extensions" / f"{ext_id}.json").read_text(encoding="utf-8"))
             if ext.get("source") != "git":
@@ -182,11 +282,14 @@ def build_plan(
                     }
                 )
 
+    pkg_build_jobs = [pkg_jobs_by_key[k] for k in sorted(pkg_jobs_by_key.keys())]
     git_build_jobs = [git_jobs_by_key[k] for k in sorted(git_jobs_by_key.keys())]
     return {
         "channels": channels,
+        "pkg_build_jobs": pkg_build_jobs,
         "git_build_jobs": git_build_jobs,
         "has_channels": bool(channels),
+        "has_pkg_builds": bool(pkg_build_jobs),
         "has_git_builds": bool(git_build_jobs),
         "distro_repo": channels[0]["distro_repo"] if channels else "",
         "distro_ref": channels[0]["distro_ref"] if channels else "",
@@ -200,6 +303,7 @@ def main() -> int:
     parser.add_argument("--event", required=True, choices=("push", "workflow_dispatch"))
     parser.add_argument("--system-version", default="")
     parser.add_argument("--channel", default="")
+    parser.add_argument("--packages", default="")
     parser.add_argument("--extensions", default="")
     parser.add_argument("--github-output", default=os.environ.get("GITHUB_OUTPUT", ""))
     args = parser.parse_args()
@@ -210,14 +314,17 @@ def main() -> int:
         event=args.event,
         system_version=args.system_version,
         channel=args.channel,
+        packages_filter=args.packages,
         extensions_filter=args.extensions,
     )
 
     if args.github_output:
         with open(args.github_output, "a", encoding="utf-8") as fh:
             fh.write(f"channels={json.dumps(plan['channels'], separators=(',', ':'))}\n")
+            fh.write(f"pkg_build_jobs={json.dumps(plan['pkg_build_jobs'], separators=(',', ':'))}\n")
             fh.write(f"git_build_jobs={json.dumps(plan['git_build_jobs'], separators=(',', ':'))}\n")
             fh.write(f"has_channels={'true' if plan['has_channels'] else 'false'}\n")
+            fh.write(f"has_pkg_builds={'true' if plan['has_pkg_builds'] else 'false'}\n")
             fh.write(f"has_git_builds={'true' if plan['has_git_builds'] else 'false'}\n")
             fh.write(f"distro_repo={plan['distro_repo']}\n")
             fh.write(f"distro_ref={plan['distro_ref']}\n")

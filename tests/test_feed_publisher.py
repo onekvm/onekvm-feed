@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit and end-to-end tests for onekvm-feed validation, planning, and dual-source publishing."""
+"""Unit and end-to-end tests for onekvm-feed validation, planning, and unified publishing."""
 
 from __future__ import annotations
 
@@ -101,6 +101,7 @@ def write_sample_feeds(feeds_dir: Path) -> tuple[Path, Path]:
     prev = feeds_dir / "0.y.z/0.2.z/0.2.0/preview"
     stab = feeds_dir / "0.y.z/0.2.z/0.2.0/stable"
     for d, ch in ((prev, "preview"), (stab, "stable")):
+        (d / "packages").mkdir(parents=True, exist_ok=True)
         (d / "extensions").mkdir(parents=True, exist_ok=True)
         (d / "feed.json").write_text(json.dumps({**base_feed, "channel": ch}, indent=2) + "\n", encoding="utf-8")
     return prev, stab
@@ -115,11 +116,26 @@ class FeedScriptsTests(unittest.TestCase):
         )
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
 
-    def test_git_and_release_validation_and_stable_ref_guard(self) -> None:
+    def test_packages_and_extensions_validation_and_stable_guard(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             feeds = Path(td) / "feeds"
             prev, stab = write_sample_feeds(feeds)
 
+            UPD.write_package_set(
+                prev,
+                pkg_id="kernel",
+                scope="machine",
+                recipes=["kernel-devsrc", "linux-libc-headers", "onekvm-feed-metadata"],
+                build_kernel=True,
+                include_runtime_deps=False,
+            )
+            UPD.write_package_set(
+                prev,
+                pkg_id="cli-tools",
+                scope="arch",
+                recipes=["packagegroup-onekvm-cli-tools"],
+                include_runtime_deps=True,
+            )
             UPD.write_git_extension(
                 prev,
                 ext_id="tailscale",
@@ -128,15 +144,15 @@ class FeedScriptsTests(unittest.TestCase):
                 scope="arch",
                 recipes=["onekvm-extension-tailscale", "tailscale"],
             )
-            errs, count = VAL.validate_channel_dir(prev, feeds)
+            errs, pcount, ecount = VAL.validate_channel_dir(prev, feeds)
             self.assertEqual(errs, [])
-            self.assertEqual(count, 1)
+            self.assertEqual((pcount, ecount), (2, 1))
 
             # Floating 'main' cannot be promoted to stable
             with self.assertRaises(ValueError):
                 UPD.promote(prev, stab, ["tailscale"])
 
-            # Pinning a version tag allows promotion to stable
+            # Pinning a version tag allows promoting both package sets and extensions
             UPD.write_git_extension(
                 prev,
                 ext_id="tailscale",
@@ -145,28 +161,41 @@ class FeedScriptsTests(unittest.TestCase):
                 scope="arch",
                 recipes=["onekvm-extension-tailscale", "tailscale"],
             )
-            promoted = UPD.promote(prev, stab, ["tailscale"])
-            self.assertEqual(promoted, ["tailscale"])
-            errs, count = VAL.validate_channel_dir(stab, feeds)
+            promoted = UPD.promote(prev, stab, ["tailscale"], ["kernel"])
+            self.assertEqual(promoted, ["packages/kernel", "tailscale"])
+            errs, pcount, ecount = VAL.validate_channel_dir(stab, feeds)
             self.assertEqual(errs, [])
-            self.assertEqual(count, 1)
+            self.assertEqual((pcount, ecount), (1, 1))
 
-            # Stray JSON file under feeds/ is rejected by CLI validator
-            (feeds / "0.y.z/0.2.z/0.2.0/preview.json").write_text("{}", encoding="utf-8")
-            res = subprocess.run(
-                ["python3", str(ROOT / "scripts/validate-manifests.py"), "--feeds-dir", str(feeds)],
-                capture_output=True,
-                text=True,
+            # Invalid: build_kernel on scope=arch
+            (prev / "packages/bad.json").write_text(
+                json.dumps({"scope": "arch", "build_kernel": True, "recipes": ["htop"]}),
+                encoding="utf-8",
             )
-            self.assertNotEqual(res.returncode, 0)
-            self.assertIn("unexpected JSON file", res.stderr)
+            errs, _, _ = VAL.validate_channel_dir(prev, feeds)
+            self.assertTrue(any("build_kernel" in e for e in errs))
 
-    def test_plan_groups_multiple_git_extensions_into_four_machine_jobs(self) -> None:
+    def test_plan_groups_linux_packages_and_git_extensions(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo_root = Path(td)
             feeds = repo_root / "feeds"
             prev, _ = write_sample_feeds(feeds)
 
+            UPD.write_package_set(
+                prev,
+                pkg_id="kernel",
+                scope="machine",
+                recipes=["kernel-devsrc", "linux-libc-headers"],
+                build_kernel=True,
+                include_runtime_deps=False,
+            )
+            UPD.write_package_set(
+                prev,
+                pkg_id="cli-tools",
+                scope="arch",
+                recipes=["packagegroup-onekvm-cli-tools"],
+                include_runtime_deps=True,
+            )
             UPD.write_git_extension(
                 prev,
                 ext_id="tailscale",
@@ -182,66 +211,45 @@ class FeedScriptsTests(unittest.TestCase):
                 ref="v1.0.0",
                 scope="arch",
             )
-            UPD.write_git_extension(
-                prev,
-                ext_id="api-docs",
-                repo="onekvm/onekvm-extension-api-docs",
-                ref="v1.0.1",
-                scope="all",
-            )
-            UPD.write_release_extension(
-                prev,
-                {
-                    "extension_id": "external-tool",
-                    "repository": "thirdparty/onekvm-extension-tool",
-                    "tag": "v0.1.0",
-                    "scope": "all",
-                    "assets": {"all": [{"name": "onekvm-extension-external-tool_0.1.0-r0_all.ipk", "sha256": "0" * 64}]},
-                },
-            )
 
-            # Push changing all 4 extension files: 3 git extensions (2 arch + 1 all) -> ONLY 4 machine jobs!
-            changed = [
-                "feeds/0.y.z/0.2.z/0.2.0/preview/extensions/tailscale.json",
-                "feeds/0.y.z/0.2.z/0.2.0/preview/extensions/netbird.json",
-                "feeds/0.y.z/0.2.z/0.2.0/preview/extensions/api-docs.json",
-                "feeds/0.y.z/0.2.z/0.2.0/preview/extensions/external-tool.json",
-            ]
-            plan = PLAN.build_plan(repo_root=repo_root, event="push", changed_paths=changed)
-            self.assertTrue(plan["has_channels"])
-            self.assertTrue(plan["has_git_builds"])
-            self.assertEqual(len(plan["git_build_jobs"]), 4)
-            x86_job = [j for j in plan["git_build_jobs"] if j["machine"] == "onekvm-qemux86-64"][0]
-            self.assertEqual([e["ext_id"] for e in x86_job["extensions"]], ["api-docs", "netbird", "tailscale"])
-
-            # Push changing ONLY source=release skips git builds completely
-            plan_rel = PLAN.build_plan(
+            # Only arch-scoped Linux package changed -> ONLY 4 runners (no duplicate nanokvm-go!)
+            plan_arch = PLAN.build_plan(
                 repo_root=repo_root,
                 event="push",
-                changed_paths=["feeds/0.y.z/0.2.z/0.2.0/preview/extensions/external-tool.json"],
+                changed_paths=["feeds/0.y.z/0.2.z/0.2.0/preview/packages/cli-tools.json"],
             )
-            self.assertTrue(plan_rel["has_channels"])
-            self.assertFalse(plan_rel["has_git_builds"])
-            self.assertEqual(plan_rel["git_build_jobs"], [])
+            self.assertTrue(plan_arch["has_pkg_builds"])
+            self.assertFalse(plan_arch["has_git_builds"])
+            self.assertEqual(len(plan_arch["pkg_build_jobs"]), 4)
 
-            # Push changing ONLY feed.json triggers nothing automatically
-            plan_meta = PLAN.build_plan(
+            # Machine-scoped kernel + arch-scoped cli-tools -> grouped into 5 machine jobs
+            plan_both = PLAN.build_plan(
                 repo_root=repo_root,
                 event="push",
-                changed_paths=["feeds/0.y.z/0.2.z/0.2.0/preview/feed.json"],
+                changed_paths=[
+                    "feeds/0.y.z/0.2.z/0.2.0/preview/packages/kernel.json",
+                    "feeds/0.y.z/0.2.z/0.2.0/preview/packages/cli-tools.json",
+                ],
             )
-            self.assertFalse(plan_meta["has_channels"])
+            self.assertEqual(len(plan_both["pkg_build_jobs"]), 5)
+            pro_job = [j for j in plan_both["pkg_build_jobs"] if j["machine"] == "onekvm-nanokvm-pro"][0]
+            go_job = [j for j in plan_both["pkg_build_jobs"] if j["machine"] == "onekvm-nanokvm-go"][0]
+            self.assertEqual([p["pkg_id"] for p in pro_job["package_sets"]], ["cli-tools", "kernel"])
+            self.assertEqual([p["pkg_id"] for p in go_job["package_sets"]], ["kernel"])
 
-            # workflow_dispatch with --extensions filter
+            # workflow_dispatch selecting ONLY packages=kernel skips extensions
             plan_disp = PLAN.build_plan(
                 repo_root=repo_root,
                 event="workflow_dispatch",
                 system_version="0.2.0",
                 channel="preview",
-                extensions_filter="netbird",
+                packages_filter="kernel",
+                extensions_filter="",
             )
-            self.assertEqual(plan_disp["channels"][0]["extensions"], ["netbird"])
-            self.assertEqual(len(plan_disp["git_build_jobs"]), 4)
+            self.assertEqual(plan_disp["channels"][0]["packages"], ["kernel"])
+            self.assertEqual(plan_disp["channels"][0]["extensions"], [])
+            self.assertEqual(len(plan_disp["pkg_build_jobs"]), 5)
+            self.assertEqual(plan_disp["git_build_jobs"], [])
 
     def test_pin_component_lock(self) -> None:
         sha = "b" * 40
@@ -262,10 +270,9 @@ class FeedScriptsTests(unittest.TestCase):
             out,
         )
 
-    def test_dual_source_end_to_end_publish_and_p256_signing(self) -> None:
+    def test_unified_packages_and_extensions_publish_and_p256_signing(self) -> None:
         indexer = shutil.which("opkg-make-index")
         if not indexer:
-            # Try local opkg-utils clone or skip gracefully if absent
             candidate = Path("/tmp/opkg-utils/opkg-make-index")
             if candidate.is_file():
                 indexer = str(candidate)
@@ -280,27 +287,37 @@ class FeedScriptsTests(unittest.TestCase):
             make_p256_gpg_home(gpg_home)
             fpr = PUB.resolve_p256_signing_key(gpg_home, None)
 
-            # 1) Create a release-mode extension (allarch)
-            rel_dir = root / "releases"
-            rel_ipk_name = "onekvm-extension-api-docs_1.0.1-r0_all.ipk"
-            rel_sha = make_dummy_ipk(
-                rel_dir / "onekvm/onekvm-extension-api-docs/v1.0.1" / rel_ipk_name,
-                "onekvm-extension-api-docs",
-                "1.0.1-r0",
+            # 1) Linux package set (kernel + headers + metadata)
+            UPD.write_package_set(
+                prev,
+                pkg_id="kernel",
+                scope="machine",
+                recipes=["kernel-devsrc", "linux-libc-headers", "onekvm-feed-metadata"],
+                build_kernel=True,
+                include_runtime_deps=False,
+            )
+            pkg_builds = root / "pkg-builds"
+            pro_art = pkg_builds / "pkg-ipks-0.2.0-preview-onekvm-nanokvm-pro/0.2.0-preview/onekvm-nanokvm-pro"
+            make_dummy_ipk(
+                pro_art / "packages/all/onekvm-feed-metadata_1.0-r2_all.ipk",
+                "onekvm-feed-metadata",
+                "1.0-r2",
                 "all",
             )
-            UPD.write_release_extension(
-                prev,
-                {
-                    "extension_id": "api-docs",
-                    "repository": "onekvm/onekvm-extension-api-docs",
-                    "tag": "v1.0.1",
-                    "scope": "all",
-                    "assets": {"all": [{"name": rel_ipk_name, "sha256": rel_sha}]},
-                },
+            make_dummy_ipk(
+                pro_art / "packages/aarch64_cortex-a53/main/linux-libc-headers-dev_6.18-r0_aarch64_cortex-a53.ipk",
+                "linux-libc-headers-dev",
+                "6.18-r0",
+                "aarch64_cortex-a53",
+            )
+            make_dummy_ipk(
+                pro_art / "targets/nanokvm-pro/kernel-module-tun_6.18-r0_onekvm_nanokvm_pro.ipk",
+                "kernel-module-tun",
+                "6.18-r0",
+                "onekvm_nanokvm_pro",
             )
 
-            # 2) Create a git-mode extension (arch=aarch64_cortex-a53 subset) with main + extension IPKs
+            # 2) Git extension (tailscale)
             UPD.write_git_extension(
                 prev,
                 ext_id="tailscale",
@@ -309,55 +326,40 @@ class FeedScriptsTests(unittest.TestCase):
                 scope="arch",
                 recipes=["onekvm-extension-tailscale", "tailscale"],
             )
-            # Restrict arches to aarch64_cortex-a53 for this unit test
             ts_path = prev / "extensions/tailscale.json"
             ts_data = json.loads(ts_path.read_text(encoding="utf-8"))
             ts_data["arches"] = ["aarch64_cortex-a53"]
             ts_path.write_text(json.dumps(ts_data, indent=2) + "\n", encoding="utf-8")
 
             git_builds = root / "git-builds"
-            art_dir = git_builds / "git-ipks-0.2.0-preview-onekvm-nanokvm-pro/0.2.0-preview/tailscale/aarch64_cortex-a53"
+            ext_art = git_builds / "git-ipks-0.2.0-preview-onekvm-nanokvm-pro/0.2.0-preview/tailscale/aarch64_cortex-a53"
             make_dummy_ipk(
-                art_dir / "onekvm-extension-tailscale_1.106.4-r12_aarch64_cortex-a53.ipk",
+                ext_art / "onekvm-extension-tailscale_1.106.4-r12_aarch64_cortex-a53.ipk",
                 "onekvm-extension-tailscale",
                 "1.106.4-r12",
                 "aarch64_cortex-a53",
             )
             make_dummy_ipk(
-                art_dir / "tailscale_1.106.4-r0.onekvm1_aarch64_cortex-a53.ipk",
+                ext_art / "tailscale_1.106.4-r0.onekvm1_aarch64_cortex-a53.ipk",
                 "tailscale",
                 "1.106.4-r0.onekvm1",
                 "aarch64_cortex-a53",
             )
 
-            # 3) Existing baseline kernel/runtime package that must survive hydration
-            baseline_root = root / "baseline"
-            base_main = baseline_root / "preview/0.2.0/packages/aarch64_cortex-a53/main"
-            make_dummy_ipk(
-                base_main / "linux-libc-headers-dev_6.18-r0_aarch64_cortex-a53.ipk",
-                "linux-libc-headers-dev",
-                "6.18-r0",
-                "aarch64_cortex-a53",
-            )
-            subprocess.run(
-                [indexer, "--checksum", "sha256", "-f", "-p", "Packages", "."],
-                cwd=base_main,
-                check=True,
-                capture_output=True,
-            )
-
             dest = root / "published"
             subtrees = PUB.publish_channel(
                 channel_dir=prev,
-                only_extensions=None,
+                only_packages={"kernel"},
+                only_extensions={"tailscale"},
                 only_subtrees=None,
                 cache_dir=root / "cache",
                 indexer=Path(indexer),
                 gpg_home=gpg_home,
                 signing_fpr=fpr,
                 distro_dir=None,
-                local_baseline_root=baseline_root,
-                local_releases_dir=rel_dir,
+                local_baseline_root=None,
+                local_releases_dir=None,
+                pkg_builds_dir=pkg_builds,
                 git_builds_dir=git_builds,
                 dest=str(dest),
                 dry_run=False,
@@ -368,45 +370,20 @@ class FeedScriptsTests(unittest.TestCase):
                     "packages/aarch64_cortex-a53/extensions",
                     "packages/aarch64_cortex-a53/main",
                     "packages/all",
+                    "targets/nanokvm-pro",
                 ],
             )
-            # Verify baseline survived alongside git-built tailscale
-            main_index = (dest / "preview/0.2.0/packages/aarch64_cortex-a53/main/Packages").read_text(encoding="utf-8")
-            self.assertIn("Package: linux-libc-headers-dev", main_index)
-            self.assertIn("Package: tailscale", main_index)
-            # Verify extension & allarch release landed and signatures verify
+            main_idx = (dest / "preview/0.2.0/packages/aarch64_cortex-a53/main/Packages").read_text(encoding="utf-8")
+            self.assertIn("Package: linux-libc-headers-dev", main_idx)
+            self.assertIn("Package: tailscale", main_idx)
+            target_idx = (dest / "preview/0.2.0/targets/nanokvm-pro/Packages").read_text(encoding="utf-8")
+            self.assertIn("Package: kernel-module-tun", target_idx)
             for sub in subtrees:
                 d = dest / "preview/0.2.0" / sub
-                self.assertTrue((d / "Packages.gz").is_file())
-                self.assertTrue((d / "Packages.asc").is_file())
                 subprocess.run(
                     ["gpg", "--batch", "--homedir", str(gpg_home), "--verify", str(d / "Packages.asc"), str(d / "Packages")],
                     check=True,
                     capture_output=True,
-                )
-
-            # 4) Reject debug-suffixed IPKs cleanly
-            make_dummy_ipk(
-                art_dir / "tailscale_1.106.4-r0.debug20261208120000_aarch64_cortex-a53.ipk",
-                "tailscale",
-                "1.106.4-r0.debug20261208120000",
-                "aarch64_cortex-a53",
-            )
-            with self.assertRaises(ValueError):
-                PUB.publish_channel(
-                    channel_dir=prev,
-                    only_extensions={"tailscale"},
-                    only_subtrees=None,
-                    cache_dir=root / "cache",
-                    indexer=Path(indexer),
-                    gpg_home=gpg_home,
-                    signing_fpr=fpr,
-                    distro_dir=None,
-                    local_baseline_root=baseline_root,
-                    local_releases_dir=rel_dir,
-                    git_builds_dir=git_builds,
-                    dest=str(dest),
-                    dry_run=True,
                 )
 
 

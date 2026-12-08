@@ -1,0 +1,11 @@
+{
+  "description": "Kernel modules, kernel-devsrc, linux-libc-headers, and signed feed expiration metadata",
+  "scope": "machine",
+  "build_kernel": true,
+  "recipes": [
+    "kernel-devsrc",
+    "linux-libc-headers",
+    "onekvm-feed-metadata"
+  ],
+  "include_runtime_deps": false
+}

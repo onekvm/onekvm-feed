@@ -141,8 +141,29 @@ def route_ipk_subtree(scope: str, target_key: str, filename: str, targets: dict[
     raise ValueError(f"unsupported scope {scope!r}")
 
 
-def load_channel(channel_dir: Path, only_extensions: set[str] | None) -> tuple[dict, dict[str, dict]]:
+def load_channel(
+    channel_dir: Path,
+    *,
+    only_packages: set[str] | None,
+    only_extensions: set[str] | None,
+) -> tuple[dict, dict[str, dict], dict[str, dict]]:
     feed = json.loads((channel_dir / "feed.json").read_text(encoding="utf-8"))
+
+    pkg_dir = channel_dir / "packages"
+    packages: dict[str, dict] = {}
+    if pkg_dir.is_dir():
+        for pkg_file in sorted(pkg_dir.glob("*.json")):
+            pkg_id = pkg_file.stem
+            if only_packages is not None and pkg_id not in only_packages:
+                continue
+            packages[pkg_id] = json.loads(pkg_file.read_text(encoding="utf-8"))
+    if only_packages is not None:
+        missing = sorted(only_packages - set(packages.keys()))
+        if missing:
+            raise FileNotFoundError(
+                f"requested package set(s) not found under {pkg_dir}: {', '.join(missing)}"
+            )
+
     ext_dir = channel_dir / "extensions"
     extensions: dict[str, dict] = {}
     if ext_dir.is_dir():
@@ -157,22 +178,62 @@ def load_channel(channel_dir: Path, only_extensions: set[str] | None) -> tuple[d
             raise FileNotFoundError(
                 f"requested extension(s) not found under {ext_dir}: {', '.join(missing)}"
             )
-    return feed, extensions
+    return feed, packages, extensions
 
 
 def collect_items(
     *,
     feed: dict,
+    packages: dict[str, dict],
     extensions: dict[str, dict],
     only_subtrees: set[str] | None,
+    pkg_builds_dir: Path | None,
     git_builds_dir: Path | None,
 ) -> dict[str, list[dict]]:
-    """Map relative subtree -> list of item descriptors (kind='release'|'git')."""
+    """Map relative subtree -> list of item descriptors (kind='local'|'release')."""
     targets: dict[str, str] = feed["targets"]
     arches: dict[str, str] = feed["arches"]
     slug = f"{feed['system_version']}-{feed['channel']}"
     by_subtree: dict[str, list[dict]] = {}
+    seen_per_subtree: dict[str, set[str]] = {}
 
+    def add_item(subtree: str, item: dict) -> None:
+        if only_subtrees is not None and subtree not in only_subtrees:
+            return
+        seen = seen_per_subtree.setdefault(subtree, set())
+        if item["name"] in seen:
+            return
+        seen.add(item["name"])
+        by_subtree.setdefault(subtree, []).append(item)
+
+    # 1) Collect Linux/OE package builds from --pkg-builds-dir
+    if packages:
+        if pkg_builds_dir is None:
+            raise ValueError("package sets selected, but --pkg-builds-dir was not provided")
+        # Support either <pkg_builds_dir>/<slug>/<machine>/{packages,targets}/...
+        # or downloaded artifact dirs <pkg_builds_dir>/pkg-ipks-*/<slug>/<machine>/{packages,targets}/...
+        machine_roots: list[Path] = []
+        direct_slug = pkg_builds_dir / slug
+        if direct_slug.is_dir():
+            machine_roots.extend(p for p in sorted(direct_slug.iterdir()) if p.is_dir())
+        for art_slug in sorted(pkg_builds_dir.glob(f"*/{slug}")):
+            if art_slug.is_dir():
+                machine_roots.extend(p for p in sorted(art_slug.iterdir()) if p.is_dir())
+
+        collected_pkg_count = 0
+        for mroot in machine_roots:
+            for ipk in sorted(mroot.rglob("*.ipk")):
+                if DEBUG_IPK_RE.search(ipk.name):
+                    raise ValueError(f"refusing debug-suffixed IPK from package build: {ipk.name}")
+                rel_subtree = ipk.parent.relative_to(mroot).as_posix()
+                add_item(rel_subtree, {"kind": "local", "path": ipk, "name": ipk.name})
+                collected_pkg_count += 1
+        if collected_pkg_count == 0:
+            raise FileNotFoundError(
+                f"no built IPKs found for package sets {sorted(packages.keys())} under {pkg_builds_dir}"
+            )
+
+    # 2) Collect extension IPKs (both source='release' and source='git')
     for ext_id, ext in sorted(extensions.items()):
         source = ext["source"]
         scope = ext["scope"]
@@ -186,10 +247,9 @@ def collect_items(
                     if DEBUG_IPK_RE.search(name):
                         raise ValueError(f"refusing debug-suffixed IPK in release feed: {name}")
                     subtree = route_ipk_subtree(scope, target_key, name, targets)
-                    if only_subtrees is not None and subtree not in only_subtrees:
-                        continue
-                    by_subtree.setdefault(subtree, []).append(
-                        {"kind": "release", "repo": repo, "tag": tag, "name": name, "sha256": sha}
+                    add_item(
+                        subtree,
+                        {"kind": "release", "repo": repo, "tag": tag, "name": name, "sha256": sha},
                     )
         elif source == "git":
             if git_builds_dir is None:
@@ -211,7 +271,6 @@ def collect_items(
                     git_builds_dir / slug / ext_id / target_key,
                     git_builds_dir / ext_id / target_key,
                 ]
-                # Also search downloaded per-machine artifact subdirectories (e.g. artifacts/git-ipks-<slug>-<machine>/<slug>/<ext>/<target>)
                 target_dirs = [d for d in candidates if d.is_dir()]
                 if not target_dirs:
                     target_dirs = [
@@ -230,11 +289,7 @@ def collect_items(
                     if DEBUG_IPK_RE.search(ipk.name):
                         raise ValueError(f"refusing debug-suffixed IPK from git build: {ipk.name}")
                     subtree = route_ipk_subtree(scope, target_key, ipk.name, targets)
-                    if only_subtrees is not None and subtree not in only_subtrees:
-                        continue
-                    by_subtree.setdefault(subtree, []).append(
-                        {"kind": "git", "path": ipk, "name": ipk.name}
-                    )
+                    add_item(subtree, {"kind": "local", "path": ipk, "name": ipk.name})
         else:
             raise ValueError(f"unsupported source {source!r} for extension {ext_id!r}")
 
@@ -297,6 +352,7 @@ def hydrate_subtree(
 def publish_channel(
     *,
     channel_dir: Path,
+    only_packages: set[str] | None,
     only_extensions: set[str] | None,
     only_subtrees: set[str] | None,
     cache_dir: Path,
@@ -306,11 +362,16 @@ def publish_channel(
     distro_dir: Path | None,
     local_baseline_root: Path | None,
     local_releases_dir: Path | None,
+    pkg_builds_dir: Path | None,
     git_builds_dir: Path | None,
     dest: str | None,
     dry_run: bool,
 ) -> list[str]:
-    feed, extensions = load_channel(channel_dir, only_extensions)
+    feed, packages, extensions = load_channel(
+        channel_dir,
+        only_packages=only_packages,
+        only_extensions=only_extensions,
+    )
     system_version = feed["system_version"]
     channel = feed["channel"]
     origin = feed["origin"]
@@ -319,16 +380,16 @@ def publish_channel(
 
     by_subtree = collect_items(
         feed=feed,
+        packages=packages,
         extensions=extensions,
         only_subtrees=only_subtrees,
+        pkg_builds_dir=pkg_builds_dir,
         git_builds_dir=git_builds_dir,
     )
     if not by_subtree:
-        print("No matching extension subtrees to publish.")
+        print("No matching subtrees to publish.")
         return []
 
-    # When publishing an arch's extensions/, also hydrate its sibling main/
-    # so enrich-extension-icons.py can compute companion Installed-Size.
     enrich_helpers: set[str] = set()
     for subtree in list(by_subtree.keys()):
         if subtree.startswith("packages/") and subtree.endswith("/extensions"):
@@ -362,7 +423,7 @@ def publish_channel(
             sub_dir.mkdir(parents=True, exist_ok=True)
             for item in items:
                 name = item["name"]
-                if item["kind"] == "git":
+                if item["kind"] == "local":
                     shutil.copy2(item["path"], sub_dir / name)
                 elif local_releases_dir is not None:
                     src = local_releases_dir / item["repo"] / item["tag"] / name
@@ -457,6 +518,15 @@ def publish_channel(
     return subtrees_to_publish
 
 
+def _parse_optional_set(raw: str | None) -> set[str] | None:
+    if raw is None:
+        return None
+    if raw == "__NONE__":
+        return set()
+    items = {s.strip() for s in raw.split(",") if s.strip()}
+    return items if items else None
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -466,9 +536,14 @@ def main() -> int:
         help="Path to feeds/<x>.y.z/<x>.<y>.z/<x>.<y>.<z>/<channel>",
     )
     parser.add_argument(
+        "--packages",
+        default=None,
+        help="Optional comma-separated package set IDs (or __NONE__ to skip packages)",
+    )
+    parser.add_argument(
         "--extensions",
-        default="",
-        help="Optional comma-separated extension ID filter (empty = all extensions in channel)",
+        default=None,
+        help="Optional comma-separated extension IDs (or __NONE__ to skip extensions)",
     )
     parser.add_argument(
         "--subtrees",
@@ -486,12 +561,8 @@ def main() -> int:
     )
     parser.add_argument("--local-baseline-root", type=Path, default=None)
     parser.add_argument("--local-releases-dir", type=Path, default=None)
-    parser.add_argument(
-        "--git-builds-dir",
-        type=Path,
-        default=None,
-        help="Directory holding IPKs built by build-git jobs",
-    )
+    parser.add_argument("--pkg-builds-dir", type=Path, default=None)
+    parser.add_argument("--git-builds-dir", type=Path, default=None)
     parser.add_argument("--dest", default=None, help="Publish destination (dir or rsync target)")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
@@ -504,11 +575,13 @@ def main() -> int:
         indexer = Path(found)
 
     signing_fpr = resolve_p256_signing_key(args.gpg_home, args.gpg_key_id)
-    only_exts = {e.strip() for e in args.extensions.split(",") if e.strip()} if args.extensions.strip() else None
+    only_pkgs = _parse_optional_set(args.packages)
+    only_exts = _parse_optional_set(args.extensions)
     only_subtrees = {s.strip() for s in args.subtrees.split(",") if s.strip()} if args.subtrees.strip() else None
 
     publish_channel(
         channel_dir=args.channel_dir,
+        only_packages=only_pkgs,
         only_extensions=only_exts,
         only_subtrees=only_subtrees,
         cache_dir=args.cache_dir,
@@ -518,6 +591,7 @@ def main() -> int:
         distro_dir=args.distro_dir,
         local_baseline_root=args.local_baseline_root,
         local_releases_dir=args.local_releases_dir,
+        pkg_builds_dir=args.pkg_builds_dir,
         git_builds_dir=args.git_builds_dir,
         dest=args.dest,
         dry_run=args.dry_run,

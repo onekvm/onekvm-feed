@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate feeds/<x>.y.z/<x>.<y>.z/<x>.<y>.<z>/<channel>/feed.json and extensions/<id>.json."""
+"""Validate feeds/<x>.y.z/<x>.<y>.z/<x>.<y>.<z>/<channel>/{feed.json,packages/*.json,extensions/*.json}."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 IPK_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9+._-]*\.ipk$")
 VER_LEAF_RE = re.compile(r"^([0-9]+)\.([0-9]+)\.([0-9]+)$")
-EXT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+ITEM_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 SAFE_REF_RE = re.compile(r"^[A-Za-z0-9._/@+-]+$")
 SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 SAFE_LAYER_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
@@ -27,8 +27,79 @@ def is_pinned_stable_ref(ref: str) -> bool:
         return True
     if ref in STABLE_DISALLOWED_REFS:
         return False
-    # Accept version tags like v1.106.4, 1.0.0, release/v1.0.0, etc.
     return bool(re.search(r"[0-9]", ref)) and not ref.startswith("refs/heads/")
+
+
+def validate_package_file(
+    path: Path,
+    *,
+    known_arches: set[str],
+    known_products: set[str],
+    known_machines: set[str],
+    rel_label: str,
+) -> list[str]:
+    errors: list[str] = []
+    pkg_id = path.stem
+    if not ITEM_ID_RE.fullmatch(pkg_id):
+        errors.append(f"{rel_label}: package set filename stem {pkg_id!r} must match [a-z0-9][a-z0-9-]*")
+        return errors
+
+    try:
+        pkg = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return [f"{rel_label}: invalid JSON: {exc}"]
+
+    if not isinstance(pkg, dict):
+        return [f"{rel_label}: root must be a JSON object"]
+
+    if "id" in pkg and pkg["id"] != pkg_id:
+        errors.append(f"{rel_label}: 'id' field {pkg['id']!r} != filename stem {pkg_id!r}")
+
+    scope = pkg.get("scope", "")
+    if scope not in ("arch", "all", "machine"):
+        errors.append(f"{rel_label}: invalid scope {scope!r} (expected arch, all, or machine)")
+        return errors
+
+    build_kernel = pkg.get("build_kernel", False)
+    if not isinstance(build_kernel, bool):
+        errors.append(f"{rel_label}: 'build_kernel' must be a boolean")
+    elif build_kernel and scope != "machine":
+        errors.append(f"{rel_label}: 'build_kernel: true' requires scope='machine'")
+
+    include_deps = pkg.get("include_runtime_deps", True)
+    if not isinstance(include_deps, bool):
+        errors.append(f"{rel_label}: 'include_runtime_deps' must be a boolean")
+
+    recipes = pkg.get("recipes", [])
+    if not isinstance(recipes, list) or not all(
+        isinstance(r, str) and SAFE_RECIPE_RE.fullmatch(r) for r in recipes
+    ):
+        errors.append(f"{rel_label}: 'recipes' must be a list of valid BitBake recipe PNs")
+    elif not recipes and not build_kernel:
+        errors.append(f"{rel_label}: must specify at least one recipe or build_kernel=true")
+
+    if "arches" in pkg:
+        if scope != "arch":
+            errors.append(f"{rel_label}: 'arches' override is only valid when scope='arch'")
+        else:
+            arches = pkg["arches"]
+            if not isinstance(arches, list) or not arches or not all(
+                isinstance(a, str) and a in known_arches for a in arches
+            ):
+                errors.append(f"{rel_label}: 'arches' must be a non-empty subset of feed arches")
+
+    if "targets" in pkg:
+        if scope != "machine":
+            errors.append(f"{rel_label}: 'targets' override is only valid when scope='machine'")
+        else:
+            targets = pkg["targets"]
+            if not isinstance(targets, list) or not targets or not all(
+                isinstance(t, str) and (t in known_products or t in known_machines)
+                for t in targets
+            ):
+                errors.append(f"{rel_label}: 'targets' must be a non-empty subset of feed targets")
+
+    return errors
 
 
 def validate_extension_file(
@@ -42,7 +113,7 @@ def validate_extension_file(
 ) -> list[str]:
     errors: list[str] = []
     ext_id = path.stem
-    if not EXT_ID_RE.fullmatch(ext_id):
+    if not ITEM_ID_RE.fullmatch(ext_id):
         errors.append(f"{rel_label}: extension filename stem {ext_id!r} must match [a-z0-9][a-z0-9-]*")
         return errors
 
@@ -177,39 +248,39 @@ def validate_extension_file(
     return errors
 
 
-def validate_channel_dir(channel_dir: Path, feeds_root: Path) -> tuple[list[str], int]:
+def validate_channel_dir(channel_dir: Path, feeds_root: Path) -> tuple[list[str], int, int]:
     errors: list[str] = []
     try:
         rel = channel_dir.relative_to(feeds_root)
     except ValueError:
-        return [f"{channel_dir}: must be located under {feeds_root}"], 0
+        return [f"{channel_dir}: must be located under {feeds_root}"], 0, 0
 
     parts = rel.parts
     if len(parts) != 4:
         return [
             f"{rel}: channel directory must follow feeds/<x>.y.z/<x>.<y>.z/<x>.<y>.<z>/<channel>"
-        ], 0
+        ], 0, 0
 
     m = VER_LEAF_RE.fullmatch(parts[2])
     if not m:
-        return [f"{rel}: version directory {parts[2]!r} must match <x>.<y>.<z>"], 0
+        return [f"{rel}: version directory {parts[2]!r} must match <x>.<y>.<z>"], 0, 0
     x, y, z = m.groups()
     if parts[0] != f"{x}.y.z" or parts[1] != f"{x}.{y}.z":
-        return [f"{rel}: parent directories must be {x}.y.z/{x}.{y}.z/{x}.{y}.{z}"], 0
+        return [f"{rel}: parent directories must be {x}.y.z/{x}.{y}.z/{x}.{y}.{z}"], 0, 0
 
     expected_ver = f"{x}.{y}.{z}"
     expected_channel = parts[3]
     if expected_channel not in ("preview", "stable"):
-        return [f"{rel}: channel directory must be 'preview' or 'stable'"], 0
+        return [f"{rel}: channel directory must be 'preview' or 'stable'"], 0, 0
 
     feed_file = channel_dir / "feed.json"
     try:
         data = json.loads(feed_file.read_text(encoding="utf-8"))
     except Exception as exc:
-        return [f"{rel}/feed.json: invalid JSON: {exc}"], 0
+        return [f"{rel}/feed.json: invalid JSON: {exc}"], 0, 0
 
     if not isinstance(data, dict):
-        return [f"{rel}/feed.json: root must be a JSON object"], 0
+        return [f"{rel}/feed.json: root must be a JSON object"], 0, 0
 
     if data.get("schema_version") != 2:
         errors.append(f"{rel}/feed.json: schema_version must be 2")
@@ -237,7 +308,7 @@ def validate_channel_dir(channel_dir: Path, feeds_root: Path) -> tuple[list[str]
         for k, v in arches.items()
     ):
         errors.append(f"{rel}/feed.json: arches must be a non-empty object mapping arch -> build machine")
-        return errors, 0
+        return errors, 0, 0
     known_arches = set(arches.keys())
 
     all_machine = data.get("all_arch_machine", "onekvm-qemux86-64")
@@ -250,9 +321,24 @@ def validate_channel_dir(channel_dir: Path, feeds_root: Path) -> tuple[list[str]
         for k, v in targets.items()
     ):
         errors.append(f"{rel}/feed.json: targets must be a non-empty object mapping product -> machine")
-        return errors, 0
+        return errors, 0, 0
     known_products = set(targets.keys())
     known_machines = set(targets.values())
+
+    pkg_dir = channel_dir / "packages"
+    pkg_count = 0
+    if pkg_dir.is_dir():
+        for pkg_file in sorted(pkg_dir.glob("*.json")):
+            pkg_count += 1
+            errors.extend(
+                validate_package_file(
+                    pkg_file,
+                    known_arches=known_arches,
+                    known_products=known_products,
+                    known_machines=known_machines,
+                    rel_label=f"{rel}/packages/{pkg_file.name}",
+                )
+            )
 
     ext_dir = channel_dir / "extensions"
     ext_count = 0
@@ -270,7 +356,7 @@ def validate_channel_dir(channel_dir: Path, feeds_root: Path) -> tuple[list[str]
                 )
             )
 
-    return errors, ext_count
+    return errors, pkg_count, ext_count
 
 
 def main() -> int:
@@ -289,25 +375,27 @@ def main() -> int:
 
     all_errors: list[str] = []
     valid_json_paths: set[Path] = set()
+    total_pkgs = 0
     total_exts = 0
 
     for feed_file in feed_files:
         channel_dir = feed_file.parent
         valid_json_paths.add(feed_file.resolve())
-        ext_dir = channel_dir / "extensions"
-        if ext_dir.is_dir():
-            for ef in ext_dir.glob("*.json"):
-                valid_json_paths.add(ef.resolve())
-        errs, count = validate_channel_dir(channel_dir, args.feeds_dir)
+        for sub in ("packages", "extensions"):
+            sub_dir = channel_dir / sub
+            if sub_dir.is_dir():
+                for jf in sub_dir.glob("*.json"):
+                    valid_json_paths.add(jf.resolve())
+        errs, pcount, ecount = validate_channel_dir(channel_dir, args.feeds_dir)
         all_errors.extend(errs)
-        total_exts += count
+        total_pkgs += pcount
+        total_exts += ecount
 
-    # Catch stray JSON files under feeds/ (e.g. legacy flat preview.json).
     for json_file in sorted(args.feeds_dir.rglob("*.json")):
         if json_file.resolve() not in valid_json_paths:
             rel = json_file.relative_to(args.feeds_dir)
             all_errors.append(
-                f"{rel}: unexpected JSON file; expected <x>.y.z/<x>.<y>.z/<x>.<y>.<z>/<channel>/feed.json or extensions/<id>.json"
+                f"{rel}: unexpected JSON file; expected <x>.y.z/<x>.<y>.z/<x>.<y>.<z>/<channel>/{{feed.json,packages/<id>.json,extensions/<id>.json}}"
             )
 
     if all_errors:
@@ -315,7 +403,10 @@ def main() -> int:
             print(f"ERROR: {err}", file=sys.stderr)
         return 1
 
-    print(f"OK: validated {len(feed_files)} feed channel(s) and {total_exts} extension manifest(s)")
+    print(
+        f"OK: validated {len(feed_files)} feed channel(s), "
+        f"{total_pkgs} package set(s), and {total_exts} extension manifest(s)"
+    )
     return 0
 
 
