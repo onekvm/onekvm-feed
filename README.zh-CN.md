@@ -77,6 +77,7 @@ feeds/
 ```
 
 - `recipes` 可选，默认 `["onekvm-extension-<id>"]`；`stable` 要求 `ref` 为 tag 或 40 位 SHA。
+- 工作流按清单中的 `ref` 检出每个扩展仓库，再通过 `ONEKVM_RELEASE_WORKTREES` 交给发行版构建。`layer` 可指定其他目录，默认为 `oe-recipes`。
 - 变更的 `source: "git"` 扩展按构建机型归并（通用架构最多 4 个 runner 并行），产出无 `.debug` 后缀的干净正式 IPK。
 
 ### 2. `source: "release"` — 拉取扩展 GitHub Release 成品发布

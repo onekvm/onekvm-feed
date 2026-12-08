@@ -27,7 +27,6 @@ def load_module(name: str, rel: str):
 VAL = load_module("validate_manifests", "scripts/validate-manifests.py")
 UPD = load_module("update_manifest", "scripts/update-manifest.py")
 PLAN = load_module("plan_publish", "scripts/plan-publish.py")
-PIN = load_module("pin_component_lock", "scripts/pin-component-lock.py")
 PUB = load_module("publish_feed", "scripts/publish-feed.py")
 
 
@@ -250,25 +249,6 @@ class FeedScriptsTests(unittest.TestCase):
             self.assertEqual(plan_disp["channels"][0]["extensions"], [])
             self.assertEqual(len(plan_disp["pkg_build_jobs"]), 5)
             self.assertEqual(plan_disp["git_build_jobs"], [])
-
-    def test_pin_component_lock(self) -> None:
-        sha = "b" * 40
-        sample = (
-            "tailscale|onekvm-extension-tailscale|https://github.com/onekvm/onekvm-extension-tailscale.git|"
-            + "1" * 40
-            + "|oe-recipes|onekvm-extension-tailscale|release/old|tailscale,onekvm-tailscale-go-native\n"
-        )
-        out = PIN.pin_lock_text(
-            sample,
-            key="tailscale",
-            repo_name="onekvm-extension-tailscale",
-            commit=sha,
-            recipes=["onekvm-extension-tailscale", "tailscale"],
-        )
-        self.assertIn(
-            f"tailscale|onekvm-extension-tailscale|file:///sources/onekvm-extension-tailscale|{sha}|oe-recipes|onekvm-extension-tailscale||tailscale,onekvm-tailscale-go-native",
-            out,
-        )
 
     def test_unified_packages_and_extensions_publish_and_p256_signing(self) -> None:
         indexer = shutil.which("opkg-make-index")

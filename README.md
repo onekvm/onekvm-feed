@@ -78,6 +78,7 @@ Available OE package groups in `onekvm-distro`: `packagegroup-onekvm-cli-tools`,
 
 - `recipes` defaults to `["onekvm-extension-<id>"]`.
 - `stable` requires a tag or 40-char commit SHA.
+- The workflow checks out each repository at its manifest `ref` and passes it to the distro build via `ONEKVM_RELEASE_WORKTREES`. Use `layer` to override the default `oe-recipes` directory.
 - Changed `source: "git"` extensions are grouped by build machine (at most 4 parallel runners for CPU-arch builds) and produce clean release IPKs without `.debug` PR suffixes.
 
 ### 2. `source: "release"` — Pull prebuilt `.ipk` from GitHub Releases

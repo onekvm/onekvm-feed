@@ -329,14 +329,6 @@ jobs:
           df -h "$PWD"
           docker info >/dev/null
 
-      - name: Check out onekvm-feed helpers
-        uses: actions/checkout@v7
-        with:
-          path: feed-repo
-          sparse-checkout: |
-            scripts/pin-component-lock.py
-          persist-credentials: false
-
       - name: Check out onekvm-distro
         uses: actions/checkout@v7
         with:
@@ -371,8 +363,8 @@ jobs:
         working-directory: ${{ github.workspace }}
         run: touch /tmp/sstate-start-marker
 
-      - name: Check out and pin git extension sources
-        id: pin
+      - name: Check out git extension sources
+        id: checkout_exts
         env:
           EXTENSIONS_JSON: ${{ toJson(matrix.extensions) }}
           WORKSPACE_ROOT: ${{ github.workspace }}
@@ -384,76 +376,57 @@ jobs:
 
           exts = json.loads(os.environ["EXTENSIONS_JSON"])
           ws = Path(os.environ["WORKSPACE_ROOT"]) / "workspace"
-          pin_script = Path(os.environ["WORKSPACE_ROOT"]) / "feed-repo/scripts/pin-component-lock.py"
-          lock_file = ws / "onekvm-distro/kas/components-extensions.lock"
-
           cloned = {}
-          all_recipes = []
-          seen_recipes = set()
+          worktrees = []
+          recipes = {}
 
           for ext in exts:
               repo = ext["repository"]
               repo_name = ext["repo_name"]
               ref = ext["ref"]
-              dest = ws / repo_name
-              if repo_name not in cloned:
+              layer = ext["layer"]
+              source = (repo, ref, layer)
+              if repo_name in cloned:
+                  if source != cloned[repo_name]:
+                      raise RuntimeError(f"conflicting extension sources for {repo_name}: {cloned[repo_name]} and {source}")
+              else:
+                  dest = ws / repo_name
                   subprocess.run(
-                      ["git", "clone", f"https://github.com/{repo}.git", str(dest)],
+                      ["git", "clone", "--no-checkout", f"https://github.com/{repo}.git", str(dest)],
                       check=True,
                   )
-                  checked_out = False
-                  for candidate in (ref, f"origin/{ref}"):
-                      res = subprocess.run(
-                          ["git", "-C", str(dest), "checkout", "--detach", candidate],
-                          stdout=subprocess.DEVNULL,
-                          stderr=subprocess.DEVNULL,
+                  branch = ref.removeprefix("refs/heads/")
+                  for candidate in (ref, f"refs/remotes/origin/{branch}"):
+                      result = subprocess.run(
+                          ["git", "-C", str(dest), "rev-parse", "--verify", "--end-of-options", f"{candidate}^{{commit}}"],
+                          capture_output=True,
+                          text=True,
                       )
-                      if res.returncode == 0:
-                          checked_out = True
+                      if result.returncode == 0:
+                          commit = result.stdout.strip()
                           break
-                  if not checked_out:
-                      raise RuntimeError(f"failed to checkout ref {ref!r} in {repo}")
-                  commit = subprocess.check_output(
-                      ["git", "-C", str(dest), "rev-parse", "HEAD"], text=True
-                  ).strip()
-                  cloned[repo_name] = commit
-              else:
-                  commit = cloned[repo_name]
+                  else:
+                      raise RuntimeError(f"failed to resolve ref {ref!r} in {repo}")
+                  subprocess.run(
+                      ["git", "-C", str(dest), "checkout", "--detach", commit],
+                      check=True,
+                  )
+                  cloned[repo_name] = source
+                  worktrees.append(repo_name if layer == "oe-recipes" else f"{repo_name}:{layer}")
+                  print(f"Checked out {repo} @ {ref} ({commit[:12]})")
 
-              cmd = [
-                  "python3",
-                  str(pin_script),
-                  "--lock-file",
-                  str(lock_file),
-                  "--key",
-                  ext["ext_id"],
-                  "--repo-name",
-                  repo_name,
-                  "--commit",
-                  commit,
-                  "--recipes",
-                  " ".join(ext["recipes"]),
-                  "--layer",
-                  ext["layer"],
-              ]
-              if ext.get("additional_targets"):
-                  cmd += ["--additional-targets", " ".join(ext["additional_targets"])]
-              subprocess.run(cmd, check=True)
-              print(f"Pinned {ext['ext_id']} ({repo} @ {ref} -> {commit[:12]})")
-
-              for pn in ext["recipes"]:
-                  if pn not in seen_recipes:
-                      seen_recipes.add(pn)
-                      all_recipes.append(pn)
+              recipes.update(dict.fromkeys(ext["recipes"]))
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
-              fh.write(f"recipes={' '.join(all_recipes)}\n")
+              fh.write(f"release_worktrees={','.join(worktrees)}\n")
+              fh.write(f"recipes={' '.join(recipes)}\n")
           PY
 
       - name: Build clean release extension IPKs
         env:
           MACHINE_ID: ${{ matrix.machine }}
-          RECIPES: ${{ steps.pin.outputs.recipes }}
+          ONEKVM_RELEASE_WORKTREES: ${{ steps.checkout_exts.outputs.release_worktrees }}
+          RECIPES: ${{ steps.checkout_exts.outputs.recipes }}
         run: |
           set -euo pipefail
           # shellcheck disable=SC2086
