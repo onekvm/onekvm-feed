@@ -207,9 +207,11 @@ jobs:
           config=$(make CONF= ONEKVM_MACHINE="$MACHINE_ID" config show)
           build_dir=$(printf '%s\n' "$config" | sed -n 's/^KAS_BUILD_DIR=//p')
           export IPK_ROOT=".oe/${build_dir#/work/}/tmp/deploy/ipk"
-          python3 - <<'PY'
+          PYTHONPATH="$PWD/scripts" python3 - <<'PY'
           import json, os, re, shutil
           from pathlib import Path
+
+          from feed_policy import system_image_only, withdrawn_from_feed
 
           DEBUG_RE = re.compile(r"\.debug[0-9]{4}")
           SKIP_SUFFIXES = ("-dbg_", "-src_", "-doc_", "-ptest_")
@@ -227,13 +229,20 @@ jobs:
           explicit_exts = {r for ps in pkg_sets for r in ps.get("recipes", []) if r.startswith("onekvm-extension-")}
 
           out_base = staged_root / slug / machine
+          directories = [(ipk_root / "all", out_base / "packages" / "all")]
+          if want_main:
+              directories.append((ipk_root / arch, out_base / "packages" / arch / "main"))
+          directories.extend((ipk_root / march, out_base / "targets" / product) for product in machine_products)
 
-          def copy_dir(src_dir: Path, dst_dir: Path) -> int:
-              if not src_dir.is_dir():
-                  return 0
-              count = 0
+          total = 0
+          policy_excluded = 0
+          for src_dir, dst_dir in directories:
               for ipk in sorted(src_dir.glob("*.ipk")):
                   name = ipk.name
+                  package = name.partition("_")[0]
+                  if system_image_only(package) or withdrawn_from_feed(package):
+                      policy_excluded += 1
+                      continue
                   if any(bad in name for bad in SKIP_SUFFIXES):
                       continue
                   if DEBUG_RE.search(name):
@@ -242,16 +251,9 @@ jobs:
                       continue
                   dst_dir.mkdir(parents=True, exist_ok=True)
                   shutil.copy2(ipk, dst_dir / name)
-                  count += 1
-              return count
+                  total += 1
 
-          total = 0
-          total += copy_dir(ipk_root / "all", out_base / "packages" / "all")
-          if want_main:
-              total += copy_dir(ipk_root / arch, out_base / "packages" / arch / "main")
-          for product in machine_products:
-              total += copy_dir(ipk_root / march, out_base / "targets" / product)
-
+          print(f"[{slug}/{machine}] skipped {policy_excluded} IPK(s) excluded by feed policy")
           if total == 0:
               raise RuntimeError(f"no Linux package IPKs collected for {machine} under {ipk_root}")
           print(f"[{slug}/{machine}] collected {total} clean IPK(s)")

@@ -367,6 +367,57 @@ class FeedScriptsTests(unittest.TestCase):
             self.assertEqual(result.returncode, 2)
             self.assertIn("--max-per-shard", result.stderr)
 
+    def test_package_build_filter_leaves_explicit_extensions_for_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            prev, _ = write_sample_feeds(root / "feeds")
+            feed = json.loads((prev / "feed.json").read_text(encoding="utf-8"))
+            distro = root / "distro"
+            policy = distro / "scripts/feed_policy.py"
+            policy.parent.mkdir(parents=True)
+            policy.write_text(
+                'def system_image_only(name):\n'
+                '    return name == "kernel"\n'
+                '\n'
+                'def withdrawn_from_feed(name):\n'
+                '    return name == "onekvm-extension-cloud"\n',
+                encoding="utf-8",
+            )
+
+            pkg_builds = root / "pkg-builds"
+            artifact = pkg_builds / "0.2.0-preview/onekvm-nanokvm"
+            target = artifact / "targets/nanokvm"
+            shared = artifact / "packages/all"
+            target.mkdir(parents=True)
+            shared.mkdir(parents=True)
+            (target / "kernel_6.18-r0_onekvm_nanokvm.ipk").touch()
+            withdrawn = "onekvm-extension-cloud_1.0-r0_all.ipk"
+            (shared / withdrawn).touch()
+            allowed = shared / "onekvm-feed-metadata_1.0-r0_all.ipk"
+            allowed.touch()
+
+            args = dict(
+                feed=feed,
+                packages={"kernel": {}},
+                extensions={"cloud": {
+                    "source": "release", "scope": "all", "repository": "onekvm/cloud", "tag": "v1.0",
+                    "assets": {"all": [{"name": withdrawn, "sha256": "0" * 64}]},
+                }},
+                only_subtrees=None,
+                pkg_builds_dir=pkg_builds,
+                git_builds_dir=None,
+                distro_dir=distro,
+            )
+            by_subtree = PUB.collect_items(**args)
+            self.assertEqual(set(by_subtree), {"packages/all"})
+            self.assertEqual(
+                [(item["name"], item["kind"]) for item in by_subtree["packages/all"]],
+                [(allowed.name, "local"), (withdrawn, "release")],
+            )
+            allowed.unlink()
+            with self.assertRaisesRegex(FileNotFoundError, "no publishable IPKs"):
+                PUB.collect_items(**args)
+
     def test_split_publish_merges_artifacts_and_signs_indexes(self) -> None:
         indexer = shutil.which("opkg-make-index")
         if not indexer:
@@ -410,12 +461,32 @@ class FeedScriptsTests(unittest.TestCase):
                 "6.18-r0",
                 "aarch64_cortex-a53",
             )
-            make_dummy_ipk(
-                pro_art / "targets/nanokvm-pro/kernel-module-tun_6.18-r0_onekvm_nanokvm_pro.ipk",
-                "kernel-module-tun",
-                "6.18-r0",
-                "onekvm_nanokvm_pro",
-            )
+            target_packages = {"kernel-devsrc", "kernel-module-foo", "kernel-modules", "linux-libc-headers"}
+            for name in sorted(target_packages):
+                make_dummy_ipk(
+                    pro_art / f"targets/nanokvm-pro/{name}_6.18-r0_onekvm_nanokvm_pro.ipk",
+                    name,
+                    "6.18-r0",
+                    "onekvm_nanokvm_pro",
+                )
+
+            # A workspace checkout can exercise the same transition check as publishing CI.
+            distro = ROOT.parent / "onekvm-distro"
+            policy_args = []
+            if (distro / "scripts/check-feed-transition.py").is_file() and (distro / "scripts/feed_policy.py").is_file():
+                policy_args = ["--distro-dir", str(distro)]
+                excluded = (
+                    "kernel", "kernel-image-6.18.67-onekvm", "kernel-vmlinux",
+                    "base-files", "systemd-conf", "onekvm-persistence", "ffmpeg",
+                )
+                for name in excluded:
+                    make_dummy_ipk(
+                        pro_art / f"targets/nanokvm-pro/{name}_6.18-r0_onekvm_nanokvm_pro.ipk",
+                        name,
+                        "6.18-r0",
+                        "onekvm_nanokvm_pro",
+                    )
+
             cli_art = pkg_builds / f"pkg-ipks-{slug}-{machine}-cli-tools" / slug / machine
             make_dummy_ipk(
                 cli_art / f"packages/{arch}/main/htop_3.4.0-r0_{arch}.ipk",
@@ -480,6 +551,7 @@ class FeedScriptsTests(unittest.TestCase):
                 "--channel-dir", str(prev), "--cache-dir", str(root / "cache"),
                 "--indexer", indexer, "--gpg-home", str(gpg_home),
                 "--local-baseline-root", str(dest), "--dest", str(dest),
+                *policy_args,
             ]
             for args in (
                 ["--packages", "kernel,cli-tools", "--extensions", "__NONE__", "--pkg-builds-dir", str(pkg_builds)],
@@ -492,7 +564,7 @@ class FeedScriptsTests(unittest.TestCase):
                 f"packages/{arch}/extensions": {"onekvm-extension-tailscale", "onekvm-extension-netbird"},
                 f"packages/{arch}/main": {"linux-libc-headers-dev", "htop", "tailscale"},
                 "packages/all": {"onekvm-feed-metadata"},
-                "targets/nanokvm-pro": {"kernel-module-tun"},
+                "targets/nanokvm-pro": target_packages,
             }
             for subtree, expected in expected_packages.items():
                 d = dest / "preview/0.2.0" / subtree

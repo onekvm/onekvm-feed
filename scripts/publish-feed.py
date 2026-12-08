@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import re
+import runpy
 import shutil
 import subprocess
 import sys
@@ -207,6 +208,7 @@ def collect_items(
     only_subtrees: set[str] | None,
     pkg_builds_dir: Path | None,
     git_builds_dir: Path | None,
+    distro_dir: Path | None = None,
 ) -> dict[str, list[dict]]:
     """Map relative subtree -> list of item descriptors (kind='local'|'release')."""
     targets: dict[str, str] = feed["targets"]
@@ -228,6 +230,11 @@ def collect_items(
     if packages:
         if pkg_builds_dir is None:
             raise ValueError("package sets selected, but --pkg-builds-dir was not provided")
+        policy = None
+        if distro_dir is not None:
+            policy_path = distro_dir / "scripts/feed_policy.py"
+            if policy_path.is_file():
+                policy = runpy.run_path(str(policy_path))
         # Support either <pkg_builds_dir>/<slug>/<machine>/{packages,targets}/...
         # or downloaded artifact dirs <pkg_builds_dir>/pkg-ipks-*/<slug>/<machine>/{packages,targets}/...
         machine_roots: list[Path] = []
@@ -237,6 +244,11 @@ def collect_items(
         collected_pkg_count = 0
         for mroot in machine_roots:
             for ipk in sorted(mroot.rglob("*.ipk")):
+                package = ipk.name.partition("_")[0]
+                if policy is not None and (
+                    policy["system_image_only"](package) or policy["withdrawn_from_feed"](package)
+                ):
+                    continue
                 if DEBUG_IPK_RE.search(ipk.name):
                     raise ValueError(f"refusing debug-suffixed IPK from package build: {ipk.name}")
                 rel_subtree = ipk.parent.relative_to(mroot).as_posix()
@@ -244,7 +256,7 @@ def collect_items(
                 collected_pkg_count += 1
         if collected_pkg_count == 0:
             raise FileNotFoundError(
-                f"no built IPKs found for package sets {sorted(packages.keys())} under {pkg_builds_dir}"
+                f"no publishable IPKs found for package sets {sorted(packages.keys())} under {pkg_builds_dir}"
             )
 
     git_roots = _artifact_roots(git_builds_dir, slug) if git_builds_dir is not None else []
@@ -393,6 +405,7 @@ def publish_channel(
         only_subtrees=only_subtrees,
         pkg_builds_dir=pkg_builds_dir,
         git_builds_dir=git_builds_dir,
+        distro_dir=distro_dir,
     )
     if not by_subtree:
         print("No matching subtrees to publish.")
