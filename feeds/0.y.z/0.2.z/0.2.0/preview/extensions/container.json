@@ -1,0 +1,9 @@
+{
+  "source": "git",
+  "repository": "onekvm/onekvm-extension-container",
+  "ref": "31bf98e67669bd3074d65cc3acb145a54f3858df",
+  "scope": "arch",
+  "recipes": [
+    "onekvm-extension-container"
+  ]
+}

@@ -1,0 +1,10 @@
+{
+  "source": "git",
+  "repository": "onekvm/onekvm-extension-frp",
+  "ref": "568a1319c21447d1596f14af93b49f6673f59d1b",
+  "scope": "arch",
+  "recipes": [
+    "onekvm-extension-frp",
+    "frpc"
+  ]
+}

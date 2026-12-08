@@ -2,5 +2,9 @@
   "source": "git",
   "repository": "onekvm/onekvm-extension-netbird",
   "ref": "31304357c29980c51923dd39e81efe09824e7cb0",
-  "scope": "arch"
+  "scope": "arch",
+  "packages": [
+    "onekvm-extension-netbird",
+    "netbird"
+  ]
 }

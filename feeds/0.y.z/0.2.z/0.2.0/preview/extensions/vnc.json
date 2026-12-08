@@ -1,0 +1,11 @@
+{
+  "source": "git",
+  "repository": "onekvm/onekvm-extension-vnc",
+  "ref": "ccf12d07f049b0910c9eabd2f59234ab2bb9e543",
+  "scope": "arch",
+  "arches": [
+    "riscv64_c906",
+    "aarch64_cortex-a53",
+    "x86_64_generic-v3"
+  ]
+}

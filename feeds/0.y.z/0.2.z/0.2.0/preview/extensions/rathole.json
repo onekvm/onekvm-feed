@@ -1,0 +1,10 @@
+{
+  "source": "git",
+  "repository": "onekvm/onekvm-extension-rathole",
+  "ref": "4190c8d283623ecdda3a836bb673945d7798f479",
+  "scope": "arch",
+  "packages": [
+    "onekvm-extension-rathole",
+    "rathole"
+  ]
+}

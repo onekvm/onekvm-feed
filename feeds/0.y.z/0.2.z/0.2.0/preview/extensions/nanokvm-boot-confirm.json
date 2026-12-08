@@ -1,0 +1,9 @@
+{
+  "source": "git",
+  "repository": "onekvm/onekvm-extension-nanokvm-boot-confirm",
+  "ref": "774abbd40f6c88cb8617e81cee1e7fdd7c51af71",
+  "scope": "machine",
+  "targets": [
+    "nanokvm"
+  ]
+}

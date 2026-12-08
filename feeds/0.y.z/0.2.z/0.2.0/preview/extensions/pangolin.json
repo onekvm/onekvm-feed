@@ -1,0 +1,10 @@
+{
+  "source": "git",
+  "repository": "onekvm/onekvm-extension-pangolin",
+  "ref": "651a517f0de88568f7c4a2c51b127286bbcdf51a",
+  "scope": "arch",
+  "recipes": [
+    "onekvm-extension-pangolin",
+    "pangolin-newt"
+  ]
+}

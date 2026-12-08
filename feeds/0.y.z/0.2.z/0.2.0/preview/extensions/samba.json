@@ -1,0 +1,10 @@
+{
+  "source": "git",
+  "repository": "onekvm/onekvm-extension-samba",
+  "ref": "293494f2c76d3e55105c714a215720011795ef19",
+  "scope": "arch",
+  "recipes": [
+    "onekvm-extension-samba",
+    "onekvm-samba-runtime"
+  ]
+}

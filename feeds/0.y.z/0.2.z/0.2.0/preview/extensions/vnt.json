@@ -1,0 +1,10 @@
+{
+  "source": "git",
+  "repository": "onekvm/onekvm-extension-vnt",
+  "ref": "5207febf363a1df99d74bf42832309c09fe560da",
+  "scope": "arch",
+  "packages": [
+    "onekvm-extension-vnt",
+    "vnt"
+  ]
+}

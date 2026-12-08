@@ -1,0 +1,10 @@
+{
+  "source": "git",
+  "repository": "onekvm/onekvm-extension-nps",
+  "ref": "fc1e65f21de3c19c83b1a8837c5dfa535c7de53c",
+  "scope": "arch",
+  "recipes": [
+    "onekvm-extension-nps",
+    "npc"
+  ]
+}

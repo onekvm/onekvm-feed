@@ -1,0 +1,10 @@
+{
+  "source": "git",
+  "repository": "onekvm/onekvm-extension-cloudflare-tunnel",
+  "ref": "8f5f1bed001418f1b8be5b4107bfc18bc62266f0",
+  "scope": "arch",
+  "recipes": [
+    "onekvm-extension-cloudflare-tunnel",
+    "cloudflared"
+  ]
+}

@@ -1,0 +1,10 @@
+{
+  "source": "git",
+  "repository": "onekvm/onekvm-extension-easytier",
+  "ref": "97b1db072570e718b0d92fd64e7bca3486002a03",
+  "scope": "arch",
+  "packages": [
+    "onekvm-extension-easytier",
+    "easytier"
+  ]
+}

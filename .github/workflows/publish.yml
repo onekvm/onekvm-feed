@@ -58,7 +58,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 2
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Validate all manifests
@@ -68,6 +68,7 @@ jobs:
         id: discover
         env:
           EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
           INPUT_VERSION: ${{ inputs.system_version }}
           INPUT_CHANNEL: ${{ inputs.channel }}
           INPUT_PACKAGES: ${{ inputs.packages }}
@@ -75,6 +76,7 @@ jobs:
         run: |
           python3 scripts/plan-publish.py \
             --event "$EVENT_NAME" \
+            --before "$BEFORE_SHA" \
             --system-version "$INPUT_VERSION" \
             --channel "$INPUT_CHANNEL" \
             --packages "$INPUT_PACKAGES" \

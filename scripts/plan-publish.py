@@ -43,19 +43,34 @@ def resolve_arch_for_machine(feed: dict, machine: str) -> str:
     raise ValueError(f"cannot determine CPU arch for machine {machine!r}")
 
 
-def discover_changed_paths(repo_root: Path, feeds_rel: str = "feeds") -> list[str]:
-    has_parent = (
-        subprocess.run(
-            ["git", "rev-parse", "--verify", "--quiet", "HEAD~1"],
-            cwd=repo_root,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        ).returncode
-        == 0
-    )
-    if has_parent:
+def discover_changed_paths(repo_root: Path, feeds_rel: str = "feeds", before_sha: str = "") -> list[str]:
+    base_ref = ""
+    if before_sha and before_sha != "0" * 40:
+        if (
+            subprocess.run(
+                ["git", "rev-parse", "--verify", "--quiet", f"{before_sha}^{{commit}}"],
+                cwd=repo_root,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            ).returncode
+            == 0
+        ):
+            base_ref = before_sha
+    if not base_ref:
+        has_parent = (
+            subprocess.run(
+                ["git", "rev-parse", "--verify", "--quiet", "HEAD~1"],
+                cwd=repo_root,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            ).returncode
+            == 0
+        )
+        if has_parent:
+            base_ref = "HEAD~1"
+    if base_ref:
         out = subprocess.check_output(
-            ["git", "diff", "--name-only", "HEAD~1", "HEAD", "--", f"{feeds_rel}/"],
+            ["git", "diff", "--name-only", base_ref, "HEAD", "--", f"{feeds_rel}/"],
             cwd=repo_root,
             text=True,
         )
@@ -92,6 +107,7 @@ def build_plan(
     channel: str = "",
     packages_filter: str = "",
     extensions_filter: str = "",
+    before_sha: str = "",
     changed_paths: list[str] | None = None,
 ) -> dict:
     selected_pkgs_by_channel: dict[str, set[str]] = {}
@@ -128,7 +144,11 @@ def build_plan(
             if exts:
                 selected_exts_by_channel[chan_rel] = exts
     else:
-        paths = changed_paths if changed_paths is not None else discover_changed_paths(repo_root, feeds_rel)
+        paths = (
+            changed_paths
+            if changed_paths is not None
+            else discover_changed_paths(repo_root, feeds_rel, before_sha=before_sha)
+        )
         for rel in paths:
             p = repo_root / rel
             if not p.is_file() or p.suffix != ".json":
@@ -305,6 +325,7 @@ def main() -> int:
     parser.add_argument("--channel", default="")
     parser.add_argument("--packages", default="")
     parser.add_argument("--extensions", default="")
+    parser.add_argument("--before", default="")
     parser.add_argument("--github-output", default=os.environ.get("GITHUB_OUTPUT", ""))
     args = parser.parse_args()
 
@@ -316,6 +337,7 @@ def main() -> int:
         channel=args.channel,
         packages_filter=args.packages,
         extensions_filter=args.extensions,
+        before_sha=args.before,
     )
 
     if args.github_output:

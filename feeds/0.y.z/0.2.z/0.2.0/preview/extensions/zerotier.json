@@ -1,0 +1,10 @@
+{
+  "source": "git",
+  "repository": "onekvm/onekvm-extension-zerotier",
+  "ref": "ada8259142390b36bc48a884cdfbc8c7b4d48599",
+  "scope": "arch",
+  "packages": [
+    "onekvm-extension-zerotier",
+    "zerotier-one"
+  ]
+}

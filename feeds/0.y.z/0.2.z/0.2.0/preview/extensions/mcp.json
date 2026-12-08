@@ -1,0 +1,9 @@
+{
+  "source": "git",
+  "repository": "onekvm/onekvm-extension-mcp",
+  "ref": "0ec3330233c5324b05fdec461df927f3637a32f4",
+  "scope": "arch",
+  "recipes": [
+    "onekvm-extension-mcp"
+  ]
+}

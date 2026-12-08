@@ -1,0 +1,10 @@
+{
+  "source": "git",
+  "repository": "onekvm/onekvm-extension-rdp",
+  "ref": "1d8f05bbb802b1477959a7e5fef7403c72cacf1b",
+  "scope": "arch",
+  "recipes": [
+    "onekvm-extension-rdp",
+    "onekvm-freerdp"
+  ]
+}

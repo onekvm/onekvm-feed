@@ -1,0 +1,10 @@
+{
+  "source": "git",
+  "repository": "onekvm/onekvm-extension-ddns",
+  "ref": "3d3f524df24f0c230c10a68b5fe1d46d8836634c",
+  "scope": "arch",
+  "recipes": [
+    "onekvm-extension-ddns",
+    "ddns-go"
+  ]
+}
