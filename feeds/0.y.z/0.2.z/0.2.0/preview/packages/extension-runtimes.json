@@ -10,6 +10,7 @@
     "ppp",
     "pptp-linux",
     "samba",
+    "uriparser",
     "wireguard-tools"
   ]
 }
