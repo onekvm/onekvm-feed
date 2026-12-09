@@ -1,0 +1,13 @@
+{
+  "description": "Optional command-line, network, development, filesystem, and iSCSI tools, including the machine-specific L2TP runtime",
+  "scope": "machine",
+  "build_kernel": false,
+  "include_runtime_deps": true,
+  "recipes": [
+    "packagegroup-onekvm-feed-tools",
+    "packagegroup-onekvm-devtools",
+    "packagegroup-onekvm-filesystem-tools",
+    "packagegroup-onekvm-iscsi",
+    "xl2tpd"
+  ]
+}

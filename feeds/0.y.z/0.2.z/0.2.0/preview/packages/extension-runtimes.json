@@ -1,0 +1,15 @@
+{
+  "description": "OpenEmbedded runtime packages for preview extensions",
+  "scope": "arch",
+  "build_kernel": false,
+  "include_runtime_deps": true,
+  "recipes": [
+    "cifs-utils",
+    "libjpeg-turbo",
+    "openvpn",
+    "ppp",
+    "pptp-linux",
+    "samba",
+    "wireguard-tools"
+  ]
+}
